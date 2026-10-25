@@ -81,7 +81,7 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
 
         const selectedItem = event.selectedRows[0];
         if (!selectedItem) {
-          console.log("Error: Tidak ada file yang dipilih.");
+          console.log("Error: No file selected.");
           return;
         }
         const fileRef = selectedItem.getValueByName("FileRef");
@@ -166,7 +166,7 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
       case "COMMAND_BATCH": {
         const selectedRows = event.selectedRows ?? [];
         if (selectedRows.length === 0) {
-          console.log("Error: Tidak ada file yang dipilih.");
+          console.log("Error: No file selected.");
           return;
         }
 
@@ -470,7 +470,7 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
       try {
         const idParam = new URLSearchParams(window.location.search).get("id") || "";
         currentFolderUrl = decodeURIComponent(idParam).toLowerCase();
-      } catch (e) {
+      } catch {
         currentFolderUrl = "";
       }
 

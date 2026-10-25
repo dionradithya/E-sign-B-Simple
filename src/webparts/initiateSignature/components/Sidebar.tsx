@@ -2,7 +2,6 @@ import * as React from 'react';
 import { WebPartContext } from "@microsoft/sp-webpart-base";
 import { Stack, PrimaryButton, Label, Checkbox, IconButton, NormalPeoplePicker, IPersonaProps, Toggle } from '@fluentui/react';
 import { IApprovalMapItem } from '../../../common/services/ApprovalService';
-import { useTouchDrag, startTouchDrag } from './TouchDragContext';
 import { ISignaturePlaceholder } from './PdfViewer';
 import { getSP } from '../../../common/pnpjsConfig';
 import { WhitelistService } from '../../../common/services/WhitelistService';
@@ -224,10 +223,6 @@ const Sidebar: React.FC<ISidebarProps> = ({
                 const badgeNumber =
                     whitelistItem?.BadgeNumber || "";
 
-                console.log("APPROVER EMAIL:", email);
-                console.log("APPROVER WHITELIST ITEM:", whitelistItem);
-                console.log("APPROVER BADGE FROM LIST:", badgeNumber);
-
                 const newApprover: IApprover = {
                     id: parseInt(item.key as string) || 0,
                     displayName: item.text || "",
@@ -254,23 +249,6 @@ const Sidebar: React.FC<ISidebarProps> = ({
         } finally {
             setAddingApprover(false);
         }
-    };
-
-    // Touch drag context for mobile support
-    const { setDragData, setIsDragging } = useTouchDrag();
-
-    const onDragStart = (e: React.DragEvent<HTMLButtonElement>, approver: IApprover, type: 'initial' | 'signature'): void => {
-        e.dataTransfer.setData("type", type);
-        e.dataTransfer.setData("approverId", approver.id.toString());
-        e.dataTransfer.setData("checklistName", approver.includeName.toString());
-        e.dataTransfer.setData("checklistDate", approver.includeDate.toString());
-        e.dataTransfer.setData("checklistBadge", approver.includeBadge.toString());
-        e.dataTransfer.effectAllowed = "copy";
-    };
-
-    // Touch event handler for mobile - tap to select, then tap on PDF to place
-    const handleTouchSelect = (approver: IApprover, type: 'initial' | 'signature'): void => {
-        startTouchDrag(setDragData, setIsDragging, approver, type);
     };
 
     const handleApproverChange = (
