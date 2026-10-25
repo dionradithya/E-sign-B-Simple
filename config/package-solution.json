@@ -3,7 +3,7 @@
   "solution": {
     "name": "ESignV2",
     "id": "3f1e8a1e-6f24-4c4f-9d7c-0a8b9e6d9c21",
-    "version": "1.9.1.6",
+    "version": "1.9.1.7",
     "includeClientSideAssets": true,
     "skipFeatureDeployment": true,
     "isDomainIsolated": false,
