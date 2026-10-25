@@ -116,14 +116,6 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
     const fileRef = queryParams.get('fileRef');
     const sourcePage = queryParams.get('source');
 
-    // CHANGE 5 (FEAT-002): the Approval Box section is Finance-only. A document is treated as
-    // originating from the Finance library when its source path contains LIST_FINANCE_PATH.
-    const isFinance = React.useMemo(() => {
-        const src = (sourcePage || context.pageContext.web.absoluteUrl || '').toLowerCase();
-        return src.indexOf(LIST_FINANCE_PATH.toLowerCase()) !== -1;
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [sourcePage]);
-
     // Batch mode detection (FEAT-002): the batch command redirects with a `fileRefs` query param
     // holding a URI-encoded JSON array of server-relative URLs (see FEAT-001 findings). If present
     // and it parses to an array of >=1 strings we enter batch mode; otherwise the single-file path
@@ -143,6 +135,20 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
     const isBatchMode = !!batchFileRefs;
+
+    // CHANGE 5 (FEAT-002): the Approval Box section is Finance-only. "Finance" is a document
+    // LIBRARY under /sites/DMS, so the SITE url in `source` (e.g. https://.../sites/DMS) never
+    // contains "/sites/DMS/Finance". The Finance path only appears in the FILE path. So detect
+    // Finance from the document's server-relative path(s): `fileRef` for the single flow and every
+    // entry of `batchFileRefs` for the batch flow, compared against LIST_FINANCE_PATH.
+    const isFinance = React.useMemo(() => {
+        const financePath = LIST_FINANCE_PATH.toLowerCase();
+        const refs = isBatchMode ? (batchFileRefs || []) : (fileRef ? [fileRef] : []);
+        // Treat the document as Finance when every selected document lives under the Finance
+        // library. (In batch mode all documents come from the same Finance selection.)
+        return refs.length > 0 && refs.every(r => (r || '').toLowerCase().indexOf(financePath) === 0);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [fileRef, isBatchMode, batchFileRefs]);
 
     // Per-document batch state: each document keeps its own approvers/placeholders.
     const [batchDocs, setBatchDocs] = useState<IBatchDocument[]>([]);
