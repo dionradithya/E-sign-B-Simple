@@ -231,6 +231,98 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
         });
         break;
       }
+      case "COMMAND_CANCEL_BATCH": {
+        const selectedItem = event.selectedRows[0];
+        if (!selectedItem) return;
+        const fileRef = selectedItem.getValueByName("FileRef");
+        const currentUserEmail = this.context.pageContext.user.email;
+
+        const sp = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+
+        sp.web.lists.getByTitle(LIST_PROCESS).items
+          .select("Id", "Requestor/EMail", "Requestor/Title", "Status", "BatchId")
+          .expand("Requestor")
+          .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}' and Status eq 'Processing'`)()
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          .then((items: any[]) => {
+            if (items.length === 0) {
+              Dialog.alert("No active workflow found to cancel.").catch(console.error);
+              return;
+            }
+
+            const item = items[0];
+            const requestorEmail = item.Requestor ? item.Requestor.EMail : "";
+            const requestorName = item.Requestor ? item.Requestor.Title : "Unknown";
+
+            if (requestorEmail.toLowerCase() !== currentUserEmail.toLowerCase()) {
+              Dialog.alert(`You are not authorized to cancel this request. Current Requestor is: ${requestorName}`).catch(console.error);
+              return;
+            }
+
+            const batchId: string = item.BatchId ? item.BatchId : "";
+            if (!batchId) {
+              Dialog.alert("No active workflow found to cancel.").catch(console.error);
+              return;
+            }
+
+            // Count every Processing process sharing this BatchId.
+            sp.web.lists.getByTitle(LIST_PROCESS).items
+              .select("Id")
+              .filter(`BatchId eq '${batchId.replace(/'/g, "''")}' and Status eq 'Processing'`)()
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              .then((siblings: any[]) => {
+                const n = siblings.length;
+
+                const confirmDialog = new ConfirmationDialog(
+                  `This document is part of a batch containing ${n} documents. Cancel ALL documents in this batch? This action cannot be undone.`,
+                  "Cancel Batch Confirmation"
+                );
+
+                confirmDialog.show().then(() => {
+                  if (!confirmDialog.isConfirmed) return;
+
+                  // Cancel each sibling defensively: log and continue on failure,
+                  // and retry without Notes when the Notes column is missing.
+                  const cancelAll = async (): Promise<void> => {
+                    for (const sibling of siblings) {
+                      try {
+                        try {
+                          await sp.web.lists.getByTitle(LIST_PROCESS).items.getById(sibling.Id).update({
+                            Status: "Canceled",
+                            Notes: "Canceled: batch canceled by requestor"
+                          });
+                        } catch (updateErr) {
+                          console.warn(LOG_SOURCE, "Update with Notes failed, retrying without Notes", sibling.Id, updateErr);
+                          await sp.web.lists.getByTitle(LIST_PROCESS).items.getById(sibling.Id).update({
+                            Status: "Canceled"
+                          });
+                        }
+                        await this._cancelPendingTasks(sp, sibling.Id);
+                      } catch (e) {
+                        console.error(LOG_SOURCE, "Failed to cancel batch process", sibling.Id, e);
+                      }
+                    }
+                  };
+
+                  cancelAll().then(() => {
+                    Dialog.alert("Batch successfully canceled.").then(() => {
+                      window.location.reload();
+                    }).catch(console.error);
+                  }).catch((err) => {
+                    console.error(LOG_SOURCE, "Failed to cancel batch", err);
+                    Dialog.alert("Failed to cancel batch.").catch(console.error);
+                  });
+                }).catch(console.error);
+              }).catch((err) => {
+                console.error(LOG_SOURCE, "Failed to count batch processes", err);
+                Dialog.alert("Error checking workflow status.").catch(console.error);
+              });
+          }).catch(err => {
+            console.error(err);
+            Dialog.alert("Error checking workflow status.").catch(console.error);
+          });
+        break;
+      }
       default:
         throw new Error("Unknown command");
     }
@@ -357,11 +449,34 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
     // COMMAND_1/2/3 logic above and must not alter it.
     const compareBatchCommand: Command = this.tryGetCommand("COMMAND_BATCH");
     if (compareBatchCommand) {
-      // Finance-library detection: web server-relative URL starts with /sites/DMS/Finance (case-insensitive).
+      // Finance-library detection.
+      // NOTE: "Finance" is a document LIBRARY under the "/sites/DMS" site, NOT a site.
+      // So web.serverRelativeUrl is "/sites/DMS" and will NEVER contain "/sites/DMS/Finance".
+      // We must look at the current LIST/FOLDER path instead. We check, case-insensitively,
+      // whether the current list root folder OR the current folder path starts with
+      // LIST_FINANCE_PATH ("/sites/DMS/Finance"). The folder path also covers sub-folders
+      // like "/sites/DMS/Finance/Interdept".
+      const financePath = LIST_FINANCE_PATH.toLowerCase();
+
+      // 1) Library root folder path from the list context (most reliable).
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const listCtx: any = this.context.pageContext.list;
+      const listRootUrl: string = (
+        (listCtx && (listCtx.serverRelativeUrl || (listCtx.rootFolder && listCtx.rootFolder.serverRelativeUrl))) || ""
+      ).toLowerCase();
+
+      // 2) Current folder path (e.g. from the ?id= query param when inside a sub-folder).
+      let currentFolderUrl = "";
+      try {
+        const idParam = new URLSearchParams(window.location.search).get("id") || "";
+        currentFolderUrl = decodeURIComponent(idParam).toLowerCase();
+      } catch (e) {
+        currentFolderUrl = "";
+      }
+
       const isFinanceLibrary =
-        this.context.pageContext.web.serverRelativeUrl
-          .toLowerCase()
-          .indexOf(LIST_FINANCE_PATH.toLowerCase()) === 0;
+        listRootUrl.indexOf(financePath) === 0 ||
+        currentFolderUrl.indexOf(financePath) === 0;
 
       const selectedRows = this.context.listView.selectedRows ?? [];
 
@@ -391,6 +506,29 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
         isFinanceLibrary && (pdfCount >= 2 || (folderCount === 1 && selectedRows.length === 1));
 
       this.raiseOnChange();
+
+      // COMMAND_CANCEL_BATCH visibility (Finance library only). Reuses the same
+      // isFinanceLibrary / selectedRows / isPdfRow detection computed above. Shown
+      // only when, in Finance, exactly one PDF is selected AND that PDF's Processing
+      // process has a non-empty BatchId. Defaults hidden and never throws when the
+      // BatchId column is missing (handled by _getBatchIdForFileRef).
+      const compareCancelBatchCommand: Command = this.tryGetCommand("COMMAND_CANCEL_BATCH");
+      if (compareCancelBatchCommand) {
+        if (isFinanceLibrary && selectedRows.length === 1 && pdfCount === 1) {
+          const singleRow = selectedRows[0];
+          const singleFileRef: string = singleRow.getValueByName("FileRef") || "";
+          this._getBatchIdForFileRef(singleFileRef).then((batchId) => {
+            compareCancelBatchCommand.visible = isFinanceLibrary && batchId.length > 0;
+            this.raiseOnChange();
+          }).catch(() => {
+            compareCancelBatchCommand.visible = false;
+            this.raiseOnChange();
+          });
+        } else {
+          compareCancelBatchCommand.visible = false;
+          this.raiseOnChange();
+        }
+      }
     }
   }
 
@@ -428,6 +566,27 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
     } catch (e) {
       console.error("Failed to check existing workflow", e);
       return false;
+    }
+  }
+
+  /**
+   * Returns the BatchId of the Processing "Approvals Process" item for the given
+   * file, or '' when none is found. Tolerant of a missing BatchId column: any
+   * error resolves to '' so the command simply stays hidden.
+   */
+  private async _getBatchIdForFileRef(fileRef: string): Promise<string> {
+    try {
+      const sp: SPFI = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+      const items = await sp.web.lists.getByTitle(LIST_PROCESS).items
+        .select("BatchId", "Status")
+        .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}' and Status eq 'Processing'`)
+        ();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const first = items[0] as any;
+      return first && first.BatchId ? first.BatchId : "";
+    } catch (e) {
+      console.warn(LOG_SOURCE, "Failed to read BatchId for file", fileRef, e);
+      return "";
     }
   }
 }
