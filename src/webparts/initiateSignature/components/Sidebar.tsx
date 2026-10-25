@@ -406,7 +406,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
                                 {/* Error Message */}
                                 {isError && (
                                     <div className="text-danger mb-2" style={{ fontSize: '11px', fontWeight: 600 }}>
-                                        Box Specimen belum di tambahkan
+                                        Specimen box not added yet
                                     </div>
                                 )}
 

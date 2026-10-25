@@ -47,7 +47,7 @@ const SignatureComponent: React.FC<SignatureComponentProps> = ({
   const handleBack: () => void = () => onBack(false);
   const handleSave: () => void = () => {
     if (signaturePadRef.current?.isEmpty()) {
-      alert("❌ Lengkapi data sebelum menyimpan!");
+      alert("Please complete the data before saving.");
       return;
     }
     onSave(getDataURL());

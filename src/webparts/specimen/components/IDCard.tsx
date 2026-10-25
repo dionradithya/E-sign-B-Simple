@@ -160,7 +160,7 @@ export const IDCard: React.FC<IIDCardProps> = ({
             setPhoneError("");
         } catch (err) {
             console.error("Failed to save phone number:", err);
-            alert("Gagal menyimpan nomor telepon. Silakan coba lagi.");
+            alert("Failed to save the phone number. Please try again.");
         } finally {
             setIsSavingPhone(false);
         }

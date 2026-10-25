@@ -108,7 +108,7 @@ const Specimen: React.FC<ISpecimenProps> = ({ userDisplayName, context }) => {
 
   const handleSave = (val: string, type: string): void => {
     if (!val) {
-      alert("❌ Lengkapi data sebelum menyimpan!");
+      alert("Please complete the data before saving.");
       return;
     }
 
@@ -148,7 +148,7 @@ const Specimen: React.FC<ISpecimenProps> = ({ userDisplayName, context }) => {
 
     } catch (err) {
       console.error("Failed to send check request:", err);
-      alert("Gagal mengirim permintaan pengecekan.");
+      alert("Failed to send the check request.");
     } finally {
       setCheckLoading(false);
     }

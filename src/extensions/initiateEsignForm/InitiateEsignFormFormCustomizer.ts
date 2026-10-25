@@ -2,6 +2,7 @@ import * as React from 'react';
 import * as ReactDOM from 'react-dom';
 
 import { Log } from '@microsoft/sp-core-library';
+import { SPComponentLoader } from '@microsoft/sp-loader';
 import {
   BaseFormCustomizer
 } from '@microsoft/sp-listview-extensibility';
@@ -29,6 +30,7 @@ export default class InitiateEsignFormFormCustomizer
     // for the returned promise to resolve before rendering the form.
     Log.info(LOG_SOURCE, 'Activated InitiateEsignFormFormCustomizer with properties:');
     Log.info(LOG_SOURCE, JSON.stringify(this.properties, undefined, 2));
+    SPComponentLoader.loadCss('https://fonts.googleapis.com/css2?family=Parkinsans:wght@300..800&display=swap');
     return Promise.resolve();
   }
 

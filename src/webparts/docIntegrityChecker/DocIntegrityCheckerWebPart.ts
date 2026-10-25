@@ -7,6 +7,7 @@ import {
 } from '@microsoft/sp-property-pane';
 import { BaseClientSideWebPart } from '@microsoft/sp-webpart-base';
 import { IReadonlyTheme } from '@microsoft/sp-component-base';
+import { SPComponentLoader } from '@microsoft/sp-loader';
 
 import * as strings from 'DocIntegrityCheckerWebPartStrings';
 import DocIntegrityChecker from './components/DocIntegrityChecker';
@@ -38,6 +39,7 @@ export default class DocIntegrityCheckerWebPart extends BaseClientSideWebPart<ID
   }
 
   protected onInit(): Promise<void> {
+    SPComponentLoader.loadCss('https://fonts.googleapis.com/css2?family=Parkinsans:wght@300..800&display=swap');
     return this._getEnvironmentMessage().then(message => {
       this._environmentMessage = message;
     });

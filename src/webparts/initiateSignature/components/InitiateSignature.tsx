@@ -10,6 +10,7 @@ import '@pnp/sp/items';
 import PdfViewer, { ISignaturePlaceholder } from './PdfViewer';
 import Sidebar, { IApprover } from './Sidebar';
 import { TouchDragProvider } from './TouchDragContext';
+import styles from './InitiateSignature.module.scss';
 import { ApprovalService, IApprovalMapItem } from '../../../common/services/ApprovalService';
 import { generatePDFHash } from '../../../common/utils/HashHelper';
 import { PDFDocument, rgb } from 'pdf-lib';
@@ -1069,7 +1070,7 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
     return (
         <TouchDragProvider>
-            <div className="d-flex flex-column-reverse flex-md-row" style={{ height: 'calc(100vh - 100px)', overflow: 'hidden' }}>
+            <div className={`d-flex flex-column-reverse flex-md-row ${styles.initiateSignature}`} style={{ height: 'calc(100vh - 100px)', overflow: 'hidden' }}>
                 <style>{`
             .sidebar-responsive {
                 width: 100%;
@@ -1245,7 +1246,7 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                     dialogContentProps={{
                         type: DialogType.normal,
                         title: 'Validation Error',
-                        subText: 'Box Specimen approver ada yang belum di tambahkan'
+                        subText: 'One or more approvers are missing a specimen box.'
                     }}
                     modalProps={{
                         isBlocking: false,
