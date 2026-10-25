@@ -20,7 +20,7 @@ import { DEFAULT_GRID_BOX_CELLS, DEFAULT_GRID_BOX_TITLE } from '../../../common/
 import "bootstrap/dist/css/bootstrap.min.css";
 import { sanitizeApproverName, getEncodedFolderUrl } from '../../../common/utils/helper';
 import { Dialog, DialogType, DialogFooter, PrimaryButton } from '@fluentui/react';
-import { LIST_PROCESS, LIST_ACTIVITY_LOG, TENANT_DOMAIN, SITES_ESIGN, SITE_REDIRECT } from '../../../common/constants';
+import { LIST_PROCESS, LIST_ACTIVITY_LOG, TENANT_DOMAIN, SITES_ESIGN, SITE_REDIRECT, LIST_FINANCE_PATH } from '../../../common/constants';
 
 /**
  * Parameters for createProcessForDocument — the reusable per-document creation routine shared by
@@ -114,6 +114,14 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
     const queryParams = new URLSearchParams(window.location.search);
     const fileRef = queryParams.get('fileRef');
     const sourcePage = queryParams.get('source');
+
+    // CHANGE 5 (FEAT-002): the Approval Box section is Finance-only. A document is treated as
+    // originating from the Finance library when its source path contains LIST_FINANCE_PATH.
+    const isFinance = React.useMemo(() => {
+        const src = (sourcePage || context.pageContext.web.absoluteUrl || '').toLowerCase();
+        return src.indexOf(LIST_FINANCE_PATH.toLowerCase()) !== -1;
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [sourcePage]);
 
     // Batch mode detection (FEAT-002): the batch command redirects with a `fileRefs` query param
     // holding a URI-encoded JSON array of server-relative URLs (see FEAT-001 findings). If present
@@ -622,6 +630,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
     // Optional grid box: added on the page in view, burned into the PDF on Process Workflow
     const addGridBox = (): void => {
+        // CHANGE 5 (FEAT-002): grid boxes are Finance-only; never add one for a non-Finance document.
+        if (!isFinance) return;
         const id = `grid-${Date.now()}-${Math.random()}`;
         const width = 32;
         const height = 25;
@@ -975,10 +985,23 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             }
             const missingBox = doc.approvers.some(a => !doc.placeholders.some(p => p.approverId === a.id));
             if (missingBox) {
-                setBatchValidationMessage(`Document ${i + 1} ("${doc.fileName}") has an approver without a signature box. Add a box for every approver.`);
+                const missing = doc.approvers.filter(a => !doc.placeholders.some(p => p.approverId === a.id)).map(a => a.displayName);
+                setBatchValidationMessage(`Document ${i + 1} ("${doc.fileName}"): One or more approvers are missing a specimen box${missing.length ? ` (${missing.join(', ')})` : ''}. Make sure every approver has an initial or signature box.`);
                 setActiveDocIndex(i);
                 return;
             }
+        }
+
+        // CHANGE 3b: Enforce a uniform approver order (and membership) across every document in the
+        // batch. Each document's ordered approver identity sequence is built from email (falling back
+        // to id) so a different order OR a different set of approvers yields a different joined string.
+        const seq = (d: IBatchDocument): string => d.approvers.map(a => (a.email || String(a.id)).toLowerCase()).join('||');
+        const first = seq(docs[0]);
+        const offending = docs.findIndex((d, idx) => idx > 0 && seq(d) !== first);
+        if (offending !== -1) {
+            setActiveDocIndex(offending);
+            setBatchValidationMessage(`Approver order must be the same across all documents in a batch. Document ${offending + 1} ("${docs[offending].fileName}") has a different approver order (or a different set of approvers) than Document 1. Please make the approver order identical across all documents before processing.`);
+            return;
         }
 
         setBatchValidationMessage(null);
@@ -1168,6 +1191,7 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                         numPages={numPages}
                         visiblePage={visiblePage}
                         onPlaceAtCenter={placeAtCenter}
+                        isFinance={isFinance}
                         gridBoxes={gridBoxes}
                         onAddGridBox={addGridBox}
                         onUpdateGridBox={updateGridBox}

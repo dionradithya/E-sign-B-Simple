@@ -98,6 +98,7 @@ interface ISidebarProps {
     numPages: number;
     visiblePage: number;
     onPlaceAtCenter: (approver: IApprover, type: 'initial' | 'signature') => void;
+    isFinance: boolean;
     gridBoxes: IGridBox[];
     onAddGridBox: () => void;
     onUpdateGridBox: (id: string, updates: Partial<IGridBox>) => void;
@@ -130,6 +131,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
     numPages,
     visiblePage,
     onPlaceAtCenter,
+    isFinance,
     gridBoxes,
     onAddGridBox,
     onUpdateGridBox,
@@ -762,6 +764,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
                 </Stack>
             </div>
 
+            {isFinance && (
             <div className="mb-4">
                 <Label>3. Approval Box (Optional)</Label>
                 <HelpText className="mb-2">
@@ -884,6 +887,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
                     </div>
                 )}
             </div>
+            )}
 
             <div className="mb-4">
                 <Label>4. Text (Optional)</Label>
