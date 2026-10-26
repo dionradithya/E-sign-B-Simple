@@ -1,3 +1,32 @@
+import { LIST_FINANCE_PATHS } from "../constants";
+
+/**
+ * Normalize a path for Finance-location comparison: lowercase, decode percent-encoding
+ * defensively (malformed input falls back to the raw string instead of throwing), and treat
+ * query-string plus-encoding ('+') as a space.
+ */
+function normalizeFinancePath(path: string): string {
+  const plusToSpace = path.replace(/\+/g, " ");
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(plusToSpace);
+  } catch {
+    decoded = plusToSpace;
+  }
+  return decoded.toLowerCase();
+}
+
+/**
+ * Returns true when the given server-relative/document path points at a Finance-gated library
+ * (any entry of LIST_FINANCE_PATHS), including its sub-folders. Robust to literal spaces, '%20'
+ * and '+' encodings of the "Corporate Finance" space. Prefix match, same semantics as the former
+ * `indexOf(financePath) === 0` check. Dependency-free so both the command set and webpart can use it.
+ */
+export function isFinancePath(candidatePath: string): boolean {
+  if (!candidatePath) return false;
+  const candidate = normalizeFinancePath(candidatePath);
+  return LIST_FINANCE_PATHS.some(financePath => candidate.indexOf(normalizeFinancePath(financePath)) === 0);
+}
 
 export function dataURLToBlob(dataURL: string): Blob {
   const parts = dataURL.split(",");

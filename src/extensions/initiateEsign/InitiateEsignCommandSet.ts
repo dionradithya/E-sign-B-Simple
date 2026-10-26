@@ -13,7 +13,8 @@ import "@pnp/sp/lists";
 import "@pnp/sp/items";
 import ConfirmationDialog from "./components/ConfirmationDialog";
 import SignatureLogDialog from "./components/SignatureLogDialog";
-import { TENANT_DOMAIN, SITES_ESIGN, LIST_PROCESS, LIST_TASKS, LIST_ACTIVE_SITES, PAGE_INITIATE_ESIGN, LIST_FINANCE_PATH, SITE_REDIRECT } from "../../common/constants";
+import { TENANT_DOMAIN, SITES_ESIGN, LIST_PROCESS, LIST_TASKS, LIST_ACTIVE_SITES, PAGE_INITIATE_ESIGN, SITE_REDIRECT } from "../../common/constants";
+import { isFinancePath } from "../../common/utils/helper";
 import "@pnp/sp/folders";
 import "@pnp/sp/files";
 
@@ -452,31 +453,25 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
       // Finance-library detection.
       // NOTE: "Finance" is a document LIBRARY under the "/sites/DMS" site, NOT a site.
       // So web.serverRelativeUrl is "/sites/DMS" and will NEVER contain "/sites/DMS/Finance".
-      // We must look at the current LIST/FOLDER path instead. We check, case-insensitively,
-      // whether the current list root folder OR the current folder path starts with
-      // LIST_FINANCE_PATH ("/sites/DMS/Finance"). The folder path also covers sub-folders
+      // We must look at the current LIST/FOLDER path instead. We check, via the shared
+      // isFinancePath helper, whether the current list root folder OR the current folder path
+      // starts with any configured Finance library ("/sites/DMS/Finance" or
+      // "/sites/DMS/Corporate Finance"). The folder path also covers sub-folders
       // like "/sites/DMS/Finance/Interdept".
-      const financePath = LIST_FINANCE_PATH.toLowerCase();
 
       // 1) Library root folder path from the list context (most reliable).
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const listCtx: any = this.context.pageContext.list;
       const listRootUrl: string = (
         (listCtx && (listCtx.serverRelativeUrl || (listCtx.rootFolder && listCtx.rootFolder.serverRelativeUrl))) || ""
-      ).toLowerCase();
+      );
 
       // 2) Current folder path (e.g. from the ?id= query param when inside a sub-folder).
-      let currentFolderUrl = "";
-      try {
-        const idParam = new URLSearchParams(window.location.search).get("id") || "";
-        currentFolderUrl = decodeURIComponent(idParam).toLowerCase();
-      } catch {
-        currentFolderUrl = "";
-      }
+      // Passed raw to isFinancePath, which normalizes/decodes defensively.
+      const currentFolderUrl = new URLSearchParams(window.location.search).get("id") || "";
 
       const isFinanceLibrary =
-        listRootUrl.indexOf(financePath) === 0 ||
-        currentFolderUrl.indexOf(financePath) === 0;
+        isFinancePath(listRootUrl) || isFinancePath(currentFolderUrl);
 
       const selectedRows = this.context.listView.selectedRows ?? [];
 

@@ -19,9 +19,9 @@ import { PdfUtils } from '../../../common/utils/PdfUtils';
 import { IGridBox, ITextAnnotation } from '../../../common/models/IEsignState';
 import { DEFAULT_GRID_BOX_CELLS, DEFAULT_GRID_BOX_TITLE } from '../../../common/utils/GridBoxLayout';
 import "bootstrap/dist/css/bootstrap.min.css";
-import { sanitizeApproverName, getEncodedFolderUrl, generateBatchId } from '../../../common/utils/helper';
+import { sanitizeApproverName, getEncodedFolderUrl, generateBatchId, isFinancePath } from '../../../common/utils/helper';
 import { Dialog, DialogType, DialogFooter, PrimaryButton } from '@fluentui/react';
-import { LIST_PROCESS, LIST_ACTIVITY_LOG, TENANT_DOMAIN, SITES_ESIGN, SITE_REDIRECT, LIST_FINANCE_PATH } from '../../../common/constants';
+import { LIST_PROCESS, LIST_ACTIVITY_LOG, TENANT_DOMAIN, SITES_ESIGN, SITE_REDIRECT } from '../../../common/constants';
 
 /**
  * Parameters for createProcessForDocument — the reusable per-document creation routine shared by
@@ -117,13 +117,13 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
     // LIBRARY under /sites/DMS, so the SITE url in `source` (e.g. https://.../sites/DMS) never
     // contains "/sites/DMS/Finance". The Finance path only appears in the FILE path. So detect
     // Finance from the document's server-relative path(s): `fileRef` for the single flow and every
-    // entry of `batchFileRefs` for the batch flow, compared against LIST_FINANCE_PATH.
+    // entry of `batchFileRefs` for the batch flow, matched against the configured Finance libraries
+    // ("/sites/DMS/Finance" and "/sites/DMS/Corporate Finance") via the shared isFinancePath helper.
     const isFinance = React.useMemo(() => {
-        const financePath = LIST_FINANCE_PATH.toLowerCase();
         const refs = isBatchMode ? (batchFileRefs || []) : (fileRef ? [fileRef] : []);
-        // Treat the document as Finance when every selected document lives under the Finance
+        // Treat the document as Finance when every selected document lives under a Finance
         // library. (In batch mode all documents come from the same Finance selection.)
-        return refs.length > 0 && refs.every(r => (r || '').toLowerCase().indexOf(financePath) === 0);
+        return refs.length > 0 && refs.every(r => isFinancePath(r || ''));
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [fileRef, isBatchMode, batchFileRefs]);
 
