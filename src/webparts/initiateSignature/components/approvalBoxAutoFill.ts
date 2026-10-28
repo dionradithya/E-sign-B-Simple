@@ -1,6 +1,7 @@
 import { IApprovalMapItem } from '../../../common/services/ApprovalService';
 import { IGridBox } from '../../../common/models/IEsignState';
 import { computeGridBoxLayout } from '../../../common/utils/GridBoxLayout';
+import type { ISignaturePlaceholder } from './PdfViewer';
 
 /**
  * A position/size rectangle in page-percent (0-100), the same unit used by grid boxes and
@@ -72,3 +73,45 @@ export const computeCellPlaceholderRects = (box: IGridBox, cellIndex: number): I
         signatureRect: { x: sigX, y: phTop, width: phW, height: phH }
     };
 };
+
+/** Smallest allowed anchored size, in page-percent, on either axis. */
+const MIN_ANCHOR_PCT = 0.1;
+
+/**
+ * A placeholder is anchored iff all three anchor fields are present and valid. Shared by BOTH the
+ * lock logic (PdfViewer) and the track logic (recompute) so lock and track can never disagree.
+ */
+export const isAnchoredPlaceholder = (p: ISignaturePlaceholder): boolean =>
+    !!p.gridBoxId &&
+    p.cellIndex !== undefined &&
+    (p.anchorSlot === 'initial' || p.anchorSlot === 'signature');
+
+/**
+ * Re-derive x/y/width/height for every placeholder anchored to `box` from the box geometry,
+ * using computeCellPlaceholderRects so creation, move and resize all share the same cell math.
+ * Placeholders not anchored to this box are returned unchanged (reference-equal). Anchor fields,
+ * id, page, approverId and checklist flags are preserved.
+ *
+ * An anchored placeholder whose stamped cellIndex no longer fits the box's current rows*cols
+ * (e.g. a 2x2 box edited down to 1x1) is FROZEN at its last coords rather than recomputed, so
+ * computeCellPlaceholderRects is never called with an out-of-range cell. This is defense in depth:
+ * the Rows/Cols sidebar inputs are also disabled for boxes with anchored placeholders, so in
+ * normal use cellIndex always fits.
+ */
+export const recomputeAnchoredPlaceholders = (
+    box: IGridBox,
+    placeholders: ISignaturePlaceholder[]
+): ISignaturePlaceholder[] =>
+    placeholders.map(p => {
+        if (!isAnchoredPlaceholder(p) || p.gridBoxId !== box.id) return p;
+        if ((p.cellIndex as number) >= box.rows * box.cols) return p; // frozen: out-of-range cell
+        const rects = computeCellPlaceholderRects(box, p.cellIndex as number);
+        const r = p.anchorSlot === 'initial' ? rects.initialRect : rects.signatureRect;
+        return {
+            ...p,
+            x: r.x,
+            y: r.y,
+            width: Math.max(MIN_ANCHOR_PCT, r.width),
+            height: Math.max(MIN_ANCHOR_PCT, r.height)
+        };
+    });

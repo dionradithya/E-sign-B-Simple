@@ -18,7 +18,7 @@ import { generateQrCodeImageBytes } from '../../../common/utils/QrCodeHelper';
 import { PdfUtils } from '../../../common/utils/PdfUtils';
 import { IGridBox, ITextAnnotation } from '../../../common/models/IEsignState';
 import { DEFAULT_GRID_BOX_CELLS, DEFAULT_GRID_BOX_TITLE, GRID_BOX_CELL_ROLES } from '../../../common/utils/GridBoxLayout';
-import { resolveRoleRow, computeCellPlaceholderRects } from './approvalBoxAutoFill';
+import { resolveRoleRow, computeCellPlaceholderRects, recomputeAnchoredPlaceholders } from './approvalBoxAutoFill';
 import { WhitelistService } from '../../../common/services/WhitelistService';
 import "bootstrap/dist/css/bootstrap.min.css";
 import { sanitizeApproverName, getEncodedFolderUrl, generateBatchId, isFinancePath } from '../../../common/utils/helper';
@@ -704,7 +704,7 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
         // Append an approver, deduping by id across the batch and the current approvers state. The
         // placeholder is always created and linked to that id, even when the approver already exists.
-        const addSlot = (approver: IApprover, type: 'initial' | 'signature', rect: { x: number; y: number; width: number; height: number }): void => {
+        const addSlot = (approver: IApprover, type: 'initial' | 'signature', rect: { x: number; y: number; width: number; height: number }, cellIndex: number): void => {
             const alreadyPresent = approvers.some(a => a.id === approver.id) || newApprovers.some(a => a.id === approver.id);
             if (!alreadyPresent) {
                 newApprovers.push(approver);
@@ -720,7 +720,10 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                 checklistBadge: approver.includeBadge,
                 type,
                 width: rect.width,
-                height: rect.height
+                height: rect.height,
+                gridBoxId: box.id,      // anchor to the box just created
+                cellIndex,              // the loop's cell index (0..GRID_BOX_CELL_ROLES.length-1)
+                anchorSlot: type        // 'initial' | 'signature' -> which cell rect
             });
         };
 
@@ -732,11 +735,11 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
             if (roles.initialRole) {
                 const initApprover = await resolveSlotApprover(roles.initialRole);
-                if (initApprover) addSlot(initApprover, 'initial', rects.initialRect);
+                if (initApprover) addSlot(initApprover, 'initial', rects.initialRect, cellIndex);
             }
 
             const signApprover = await resolveSlotApprover(roles.signatureRole);
-            if (signApprover) addSlot(signApprover, 'signature', rects.signatureRect);
+            if (signApprover) addSlot(signApprover, 'signature', rects.signatureRect, cellIndex);
         }
 
         setGridBoxes(prev => [...prev, box]);
@@ -746,11 +749,21 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
     };
 
     const updateGridBox = (id: string, updates: Partial<IGridBox>): void => {
-        setGridBoxes(prev => prev.map(b => b.id === id ? { ...b, ...updates } : b));
+        setGridBoxes(prevBoxes => {
+            const nextBoxes = prevBoxes.map(b => b.id === id ? { ...b, ...updates } : b);
+            const nextBox = nextBoxes.find(b => b.id === id);
+            if (nextBox) {
+                // Keep anchored (auto-fill) placeholders synced to the box on move/resize/reshape.
+                setPlaceholders(prev => recomputeAnchoredPlaceholders(nextBox, prev));
+            }
+            return nextBoxes;
+        });
     };
 
     const removeGridBox = (id: string): void => {
         setGridBoxes(prev => prev.filter(b => b.id !== id));
+        // Cascade: drop placeholders anchored to this box. Manual placeholders have no gridBoxId.
+        setPlaceholders(prev => prev.filter(p => p.gridBoxId !== id));
         if (selectedId === id) setSelectedId(null);
     };
 

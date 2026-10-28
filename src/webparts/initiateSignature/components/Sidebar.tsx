@@ -183,6 +183,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
     const clampGridSize = (value: string): number => Math.min(10, Math.max(1, parseInt(value) || 1));
 
     const selectedGridBox = gridBoxes.find(b => b.id === selectedId);
+    const boxHasAnchored = !!selectedGridBox && placeholders.some(p => p.gridBoxId === selectedGridBox.id);
     const selectedText = texts.find(t => t.id === selectedId);
 
     const updateCell = (box: IGridBox, index: number, updates: Partial<IGridBoxCell>): void => {
@@ -825,6 +826,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
                                     type="number"
                                     min={1}
                                     max={10}
+                                    disabled={boxHasAnchored}
                                     value={selectedGridBox.rows}
                                     className="form-control form-control-sm"
                                     onChange={(e) => {
@@ -839,6 +841,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
                                     type="number"
                                     min={1}
                                     max={10}
+                                    disabled={boxHasAnchored}
                                     value={selectedGridBox.cols}
                                     className="form-control form-control-sm"
                                     onChange={(e) => {
@@ -848,6 +851,9 @@ const Sidebar: React.FC<ISidebarProps> = ({
                                 />
                             </div>
                         </div>
+                        {boxHasAnchored && (
+                            <HelpText className="mb-2" always>Rows and columns are fixed for an auto-filled approval box.</HelpText>
+                        )}
 
                         {selectedGridBox.cells.map((cell, i) => (
                             <div key={i} className="mb-2">

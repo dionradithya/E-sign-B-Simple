@@ -8,6 +8,7 @@ import { useTouchDrag } from './TouchDragContext';
 import { IGridBox, ITextAnnotation } from '../../../common/models/IEsignState';
 import { FREE_TEXT_LINE_HEIGHT } from '../../../common/utils/PdfUtils';
 import GridBoxPreview from './GridBoxPreview';
+import { isAnchoredPlaceholder } from './approvalBoxAutoFill';
 
 // Worker Setup - Create Blob URL from bundled worker content
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -28,6 +29,12 @@ export interface ISignaturePlaceholder {
   width: number;
   height: number;
   groupId?: string;
+  /** Id of the grid box this placeholder is anchored to. Present ONLY on auto-fill placeholders. */
+  gridBoxId?: string;
+  /** Zero-based cell index within the box (row-major, matches computeCellPlaceholderRects / GRID_BOX_CELL_ROLES). */
+  cellIndex?: number;
+  /** Which of the cell's two rects this placeholder occupies. */
+  anchorSlot?: 'initial' | 'signature';
 }
 
 /** Position and size (in %) shared by signature placeholders and grid boxes */
@@ -584,6 +591,7 @@ const PdfViewer: React.FC<IPdfViewerProps> = ({
               {/* Render Placeholders */}
               {pagePlaceholders.map(p => {
                 const isInitial = p.type === 'initial';
+                const isAnchored = isAnchoredPlaceholder(p);
                 const mainColor = isInitial ? '#0000ff' : '#0000ff'; // Blue vs Green
                 const mainColorBorder = isInitial ? 'rgba(45, 137, 239, 0.8)' : 'rgba(0, 163, 0, 0.8)'; // Blue vs Green
                 const bgColor = 'transparent'; // Transparent Box
@@ -603,11 +611,11 @@ const PdfViewer: React.FC<IPdfViewerProps> = ({
                       border: `2px dashed ${mainColorBorder}`,
                       backgroundColor: bgColor,
                       overflow: 'visible',
-                      cursor: 'move',
+                      cursor: isAnchored ? 'default' : 'move',
                       touchAction: 'none' // Prevent scroll while dragging
                     }}
-                    onMouseDown={(e) => handleMouseDown(e, p.id, 'move', p)}
-                    onTouchStart={(e) => handleTouchStart(e, p.id, 'move', p)}
+                    onMouseDown={isAnchored ? undefined : (e) => handleMouseDown(e, p.id, 'move', p)}
+                    onTouchStart={isAnchored ? undefined : (e) => handleTouchStart(e, p.id, 'move', p)}
                   >
                     {/* Floating Label: Top-Left (Outside) */}
                     <div
@@ -700,7 +708,8 @@ const PdfViewer: React.FC<IPdfViewerProps> = ({
                       )}
                     </div>
 
-                    {/* Resize Handle Visual (Bottom Right) */}
+                    {/* Resize Handle Visual (Bottom Right) - hidden for anchored (auto-fill) placeholders */}
+                    {!isAnchored && (
                     <div
                       className="position-absolute bottom-0 end-0 d-flex align-items-end justify-content-end"
                       style={{
@@ -722,6 +731,7 @@ const PdfViewer: React.FC<IPdfViewerProps> = ({
                         borderLeft: '10px solid transparent'
                       }} />
                     </div>
+                    )}
                   </div>
                 );
               })}
