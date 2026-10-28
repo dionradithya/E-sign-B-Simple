@@ -8,6 +8,7 @@ import { LIST_APPROVAL_MAP } from "../constants";
 export interface IApprovalMapItem {
   Id: number;
   Title: string; // Role / Description
+  Role: string; // Role code used to auto-fill approval-box cells (single line of text)
   Approver: {
     Id: number;
     Title: string;
@@ -50,6 +51,7 @@ export class ApprovalService {
         .items.select(
           "Id",
           "Title",
+          "Role",
           "Official/Id",
           "Official/Title",
           "Official/EMail",
@@ -71,6 +73,7 @@ export class ApprovalService {
           return {
             Id: item.Id,
             Title: item.Title,
+            Role: item.Role ?? "",
             Approver: {
               Id: item.Official.Id,
               Title: item.Official.Title,

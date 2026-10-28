@@ -22,6 +22,32 @@ export const DEFAULT_GRID_BOX_CELLS: IGridBoxCell[] = [
 ];
 
 /**
+ * Role codes for a single grid-box cell: one for the LEFT "initial" slot and one for the
+ * CENTER "signature" slot. `initialRole` is optional because the GH Finance cell has no initial
+ * slot by default (the slot is simply skipped when no Approval Map row carries that code).
+ */
+export interface IGridBoxCellRoles {
+    /** Approval Map Role code for the LEFT initial slot; undefined = cell has no initial slot */
+    initialRole?: string;
+    /** Approval Map Role code for the CENTER signature slot */
+    signatureRole: string;
+}
+
+/**
+ * Single source of truth mapping each grid-box cell to its two Approval Map role codes.
+ * Aligned to DEFAULT_GRID_BOX_CELLS by index convention only (0=Treasury top-left,
+ * 1=Budget top-right, 2=Tax bottom-left, 3=GH Finance bottom-right). This is a standalone
+ * array that deliberately shares no type with DEFAULT_GRID_BOX_CELLS so the on-screen/PDF cell
+ * model stays unchanged and the role mapping can be edited in isolation.
+ */
+export const GRID_BOX_CELL_ROLES: IGridBoxCellRoles[] = [
+    { initialRole: 'FIN_TREASURY_INIT', signatureRole: 'FIN_TREASURY_SIGN' }, // 0 Treasury
+    { initialRole: 'FIN_BUDGET_INIT', signatureRole: 'FIN_BUDGET_SIGN' },     // 1 Budget Division
+    { initialRole: 'FIN_TAX_INIT', signatureRole: 'FIN_TAX_SIGN' },           // 2 Tax Division
+    { initialRole: 'FIN_GH_INIT', signatureRole: 'FIN_GH_SIGN' }              // 3 GH Finance
+];
+
+/**
  * Keeps existing cell labels when rows/cols change; new cells start empty.
  */
 export const resizeGridBoxCells = (cells: IGridBoxCell[], rows: number, cols: number): IGridBoxCell[] =>

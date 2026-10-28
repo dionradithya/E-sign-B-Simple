@@ -100,6 +100,7 @@ interface ISidebarProps {
     isFinance: boolean;
     gridBoxes: IGridBox[];
     onAddGridBox: () => void;
+    onAddApprovalBoxAutoFill: () => void;
     onUpdateGridBox: (id: string, updates: Partial<IGridBox>) => void;
     onClearGridBoxes: () => void;
     texts: ITextAnnotation[];
@@ -133,6 +134,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
     isFinance,
     gridBoxes,
     onAddGridBox,
+    onAddApprovalBoxAutoFill,
     onUpdateGridBox,
     onClearGridBoxes,
     texts,
@@ -758,6 +760,14 @@ const Sidebar: React.FC<ISidebarProps> = ({
                         onClick={onAddGridBox}
                     >
                         Add Box
+                    </button>
+                    <button
+                        type="button"
+                        className="btn btn-sm btn-outline-secondary flex-grow-1"
+                        disabled={!fileLoaded}
+                        onClick={onAddApprovalBoxAutoFill}
+                    >
+                        Add Approval Box (auto-fill)
                     </button>
                     <button
                         type="button"

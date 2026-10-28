@@ -17,7 +17,9 @@ import { PDFDocument, rgb } from 'pdf-lib';
 import { generateQrCodeImageBytes } from '../../../common/utils/QrCodeHelper';
 import { PdfUtils } from '../../../common/utils/PdfUtils';
 import { IGridBox, ITextAnnotation } from '../../../common/models/IEsignState';
-import { DEFAULT_GRID_BOX_CELLS, DEFAULT_GRID_BOX_TITLE } from '../../../common/utils/GridBoxLayout';
+import { DEFAULT_GRID_BOX_CELLS, DEFAULT_GRID_BOX_TITLE, GRID_BOX_CELL_ROLES } from '../../../common/utils/GridBoxLayout';
+import { resolveRoleRow, computeCellPlaceholderRects } from './approvalBoxAutoFill';
+import { WhitelistService } from '../../../common/services/WhitelistService';
 import "bootstrap/dist/css/bootstrap.min.css";
 import { sanitizeApproverName, getEncodedFolderUrl, generateBatchId, isFinancePath } from '../../../common/utils/helper';
 import { Dialog, DialogType, DialogFooter, PrimaryButton } from '@fluentui/react';
@@ -639,6 +641,110 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
         setSelectedId(id);
     };
 
+    // One-click Finance action: create the same 2x2 approval box as addGridBox AND auto-fill each
+    // cell with its predefined approvers (an "initial" on the left and a "signature" in the center),
+    // resolved from the Approval Map by the Role codes in GRID_BOX_CELL_ROLES. Each auto-filled
+    // approver/placeholder stays individually removable via the existing remove controls.
+    const addApprovalBoxAutoFill = async (): Promise<void> => {
+        // Finance-only, same gate as addGridBox.
+        if (!isFinance) return;
+
+        const id = `grid-${Date.now()}-${Math.random()}`;
+        const width = 32;
+        const height = 25;
+        const box: IGridBox = {
+            id,
+            page: getTargetPage(),
+            x: (100 - width) / 2,
+            y: (100 - height) / 2,
+            width,
+            height,
+            rows: 2,
+            cols: 2,
+            title: DEFAULT_GRID_BOX_TITLE,
+            fillIns: ['', '', ''],
+            cells: DEFAULT_GRID_BOX_CELLS.map(c => ({ ...c }))
+        };
+
+        const newApprovers: IApprover[] = [];
+        const newPlaceholders: ISignaturePlaceholder[] = [];
+
+        // Resolve a role slot into an IApprover (impure: awaits the whitelist badge lookup). Returns
+        // undefined when no Approval Map row carries the code. Each lookup has its own try/catch so
+        // one bad whitelist read never discards the other slots.
+        const resolveSlotApprover = async (role: string): Promise<IApprover | undefined> => {
+            const row = resolveRoleRow(role, approvalMap);
+            if (!row) return undefined;
+
+            let badgeNumber = "";
+            try {
+                const sp = getSP(context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+                const whitelistItem = await WhitelistService.getWhitelistItem(sp, row.Approver.EMail);
+                badgeNumber = whitelistItem?.BadgeNumber || "";
+            } catch (error) {
+                console.warn(`Badge lookup failed for role "${role}"; continuing without badge.`, error);
+                badgeNumber = "";
+            }
+
+            return {
+                id: row.Approver.Id,
+                displayName: row.Approver.Title,
+                email: row.Approver.EMail,
+                jobTitle: row.Title,
+                badgeNumber,
+                includeName: false,
+                includeDate: false,
+                includeBadge: false,
+                placementMode: 'current',
+                rangeFromPage: 1,
+                rangeToPage: 1,
+                selectedPages: []
+            };
+        };
+
+        // Append an approver, deduping by id across the batch and the current approvers state. The
+        // placeholder is always created and linked to that id, even when the approver already exists.
+        const addSlot = (approver: IApprover, type: 'initial' | 'signature', rect: { x: number; y: number; width: number; height: number }): void => {
+            const alreadyPresent = approvers.some(a => a.id === approver.id) || newApprovers.some(a => a.id === approver.id);
+            if (!alreadyPresent) {
+                newApprovers.push(approver);
+            }
+            newPlaceholders.push({
+                id: `${Date.now()}-${type}-${Math.random()}`,
+                page: box.page,
+                x: rect.x,
+                y: rect.y,
+                approverId: approver.id,
+                checklistName: approver.includeName,
+                checklistDate: approver.includeDate,
+                checklistBadge: approver.includeBadge,
+                type,
+                width: rect.width,
+                height: rect.height
+            });
+        };
+
+        // Build approvers/placeholders in the required signing order: for each cell 0->3, initial
+        // before signature. Skipped slots (no matching role) simply contribute nothing.
+        for (let cellIndex = 0; cellIndex < GRID_BOX_CELL_ROLES.length; cellIndex++) {
+            const roles = GRID_BOX_CELL_ROLES[cellIndex];
+            const rects = computeCellPlaceholderRects(box, cellIndex);
+
+            if (roles.initialRole) {
+                const initApprover = await resolveSlotApprover(roles.initialRole);
+                if (initApprover) addSlot(initApprover, 'initial', rects.initialRect);
+            }
+
+            const signApprover = await resolveSlotApprover(roles.signatureRole);
+            if (signApprover) addSlot(signApprover, 'signature', rects.signatureRect);
+        }
+
+        setGridBoxes(prev => [...prev, box]);
+        setApprovers(prev => [...prev, ...newApprovers]);
+        setPlaceholders(prev => [...prev, ...newPlaceholders]);
+        setSelectedId(box.id);
+    };
+
     const updateGridBox = (id: string, updates: Partial<IGridBox>): void => {
         setGridBoxes(prev => prev.map(b => b.id === id ? { ...b, ...updates } : b));
     };
@@ -1176,6 +1282,7 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                         isFinance={isFinance}
                         gridBoxes={gridBoxes}
                         onAddGridBox={addGridBox}
+                        onAddApprovalBoxAutoFill={() => { addApprovalBoxAutoFill().catch(console.error); }}
                         onUpdateGridBox={updateGridBox}
                         onClearGridBoxes={() => setGridBoxes([])}
                         texts={texts}
