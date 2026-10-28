@@ -45,11 +45,13 @@ export const resolveRoleRow = (role: string, approvalMap: IApprovalMapItem[]): I
  * geometry stays the single source of truth shared with the on-screen preview and the PDF output.
  *
  * Layout per cell body (the rectangle below the cell's header band, inside the cell's column):
- * - SIGNATURE: a large rect (a dominant fraction of the cell body) centred both horizontally and
- *   vertically in the cell body.
- * - INITIAL: a small rect pinned to the cell body's left inner edge, sitting in the lower-middle
- *   vertically. Its right edge is clamped to the signature's left edge so the two never overlap;
- *   the signature keeps its size and the initial yields into the corner if the gap is tight.
+ * - SIGNATURE: a large rect in the UPPER part of the cell body, leaning RIGHT (its right edge sits
+ *   a small padding in from the cell's right inner edge, its top a small padding below the header
+ *   band).
+ * - INITIAL: a small rect in the LOWER part of the cell body, pinned LEFT (its left edge a small
+ *   padding in from the cell's left inner edge, its bottom a small padding above the cell bottom).
+ * The two sit on a diagonal and MAY overlap; each is clamped only to the cell body bounds, never to
+ * avoid the other.
  */
 export const computeCellPlaceholderRects = (box: IGridBox, cellIndex: number): ICellPlaceholderRects => {
     // Pass the box's percent width/height so every returned value is already page-percent.
@@ -61,25 +63,28 @@ export const computeCellPlaceholderRects = (box: IGridBox, cellIndex: number): I
     const row = layout.rows[ri];
 
     const cellBodyLeft = box.x + colW * c;
+    const cellBodyRight = cellBodyLeft + colW;
     const cellBodyTop = box.y + row.top + row.headerH;
     const cellBodyHeight = row.bottom - (row.top + row.headerH);
+    const cellBodyBottom = cellBodyTop + cellBodyHeight;
 
-    // SIGNATURE: large and centred in the cell body. Size takes priority over the initial.
+    const padX = colW * 0.04;
+    const padY = cellBodyHeight * 0.05;
+
+    // SIGNATURE: large, top-aligned, leaning right. Right edge sits padX in from the cell's right
+    // inner edge; top sits padY below the header band. Clamped to stay within the cell body.
     const sigW = colW * 0.62;
-    const sigH = cellBodyHeight * 0.62;
-    const sigX = cellBodyLeft + (colW - sigW) / 2;
-    const sigY = cellBodyTop + (cellBodyHeight - sigH) / 2;
+    const sigH = cellBodyHeight * 0.58;
+    const sigX = Math.max(cellBodyLeft, cellBodyRight - padX - sigW);
+    const sigY = cellBodyTop + padY;
 
-    // INITIAL: small, pinned to the left inner edge. Its width is capped so its right edge keeps a
-    // small gap before the signature's left edge (sigX), so the two rects stay disjoint by
-    // construction even when the large centred signature leaves only a sliver of room.
-    const initPadX = colW * 0.03;
-    const initGapX = colW * 0.02;
-    const initX = cellBodyLeft + initPadX;
-    const initW = Math.min(colW * 0.24, sigX - initGapX - initX);
+    // INITIAL: small, bottom-aligned, pinned left. Left edge sits padX in from the cell's left inner
+    // edge; bottom sits padY above the cell bottom. Clamped to stay within the cell body. No
+    // dependency on the signature rect, so overlap between the two is allowed.
+    const initW = colW * 0.27;
     const initH = cellBodyHeight * 0.30;
-    // Lower-middle of the cell body: sit below centre without dropping off the bottom edge.
-    const initY = cellBodyTop + cellBodyHeight * 0.55;
+    const initX = cellBodyLeft + padX;
+    const initY = Math.min(cellBodyBottom - padY - initH, cellBodyBottom - initH);
 
     return {
         initialRect: { x: initX, y: initY, width: initW, height: initH },
