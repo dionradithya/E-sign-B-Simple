@@ -41,11 +41,15 @@ export const resolveRoleRow = (role: string, approvalMap: IApprovalMapItem[]): I
 
 /**
  * Pure coordinate math: given a grid box and a cell index, returns the LEFT (initial) and
- * RIGHT (signature) placeholder rects in page-percent. Reuses computeGridBoxLayout so the cell
+ * CENTER (signature) placeholder rects in page-percent. Reuses computeGridBoxLayout so the cell
  * geometry stays the single source of truth shared with the on-screen preview and the PDF output.
  *
- * The initial is centred in the left half of the cell body and the signature in the right half,
- * so the two rects are always disjoint and sit below the cell's header band.
+ * Layout per cell body (the rectangle below the cell's header band, inside the cell's column):
+ * - SIGNATURE: a large rect (a dominant fraction of the cell body) centred both horizontally and
+ *   vertically in the cell body.
+ * - INITIAL: a small rect pinned to the cell body's left inner edge, sitting in the lower-middle
+ *   vertically. Its right edge is clamped to the signature's left edge so the two never overlap;
+ *   the signature keeps its size and the initial yields into the corner if the gap is tight.
  */
 export const computeCellPlaceholderRects = (box: IGridBox, cellIndex: number): ICellPlaceholderRects => {
     // Pass the box's percent width/height so every returned value is already page-percent.
@@ -60,17 +64,26 @@ export const computeCellPlaceholderRects = (box: IGridBox, cellIndex: number): I
     const cellBodyTop = box.y + row.top + row.headerH;
     const cellBodyHeight = row.bottom - (row.top + row.headerH);
 
-    const phW = colW * 0.40;
-    const phH = cellBodyHeight * 0.55;
-    const phTop = cellBodyTop + (cellBodyHeight - phH) / 2;
+    // SIGNATURE: large and centred in the cell body. Size takes priority over the initial.
+    const sigW = colW * 0.62;
+    const sigH = cellBodyHeight * 0.62;
+    const sigX = cellBodyLeft + (colW - sigW) / 2;
+    const sigY = cellBodyTop + (cellBodyHeight - sigH) / 2;
 
-    // Initial centred in the left half; signature centred in the right half.
-    const initX = cellBodyLeft + (colW / 2 - phW) / 2;
-    const sigX = cellBodyLeft + colW / 2 + (colW / 2 - phW) / 2;
+    // INITIAL: small, pinned to the left inner edge. Its width is capped so its right edge keeps a
+    // small gap before the signature's left edge (sigX), so the two rects stay disjoint by
+    // construction even when the large centred signature leaves only a sliver of room.
+    const initPadX = colW * 0.03;
+    const initGapX = colW * 0.02;
+    const initX = cellBodyLeft + initPadX;
+    const initW = Math.min(colW * 0.24, sigX - initGapX - initX);
+    const initH = cellBodyHeight * 0.30;
+    // Lower-middle of the cell body: sit below centre without dropping off the bottom edge.
+    const initY = cellBodyTop + cellBodyHeight * 0.55;
 
     return {
-        initialRect: { x: initX, y: phTop, width: phW, height: phH },
-        signatureRect: { x: sigX, y: phTop, width: phW, height: phH }
+        initialRect: { x: initX, y: initY, width: initW, height: initH },
+        signatureRect: { x: sigX, y: sigY, width: sigW, height: sigH }
     };
 };
 
