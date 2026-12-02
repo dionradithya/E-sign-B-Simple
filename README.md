@@ -1,219 +1,270 @@
-# 📝 eSign-SPFX
+# eSign SPFx (ESignV2)
 
-## 📋 Summary
+Electronic signature for PDF documents stored in SharePoint Online. Requestors pick a PDF in a document
+library, choose approvers and place signature boxes; approvers review, sign and approve or reject in a
+custom task form. Power Automate creates the approver tasks and sends the notifications.
 
-This project is a SharePoint Framework (SPFx) solution designed to handle electronic signature workflows. It includes a Form Customizer extension for initiating and handling signatures on PDF documents directly within SharePoint lists, and likely a Web Part for initiating the process.
+Solution version: **1.9.1.8** (see `config/package-solution.json`).
 
-## 🛠 Prerequisites
+---
 
-- SharePoint Online Tenant
-- **SPFx Version**: v1.22.2
-- **Node.js**: v22.14.0 (Recommended: >=22.14.0 < 23.0.0)
-- **PnP JS**: v4.14.0
-- **Yeoman** (yo) & **SharePoint Generator** (@microsoft/generator-sharepoint)
-- **PnP PowerShell** (required for associated list forms)
+## Features
 
-## 🚀 Installation
+**Requestor**
+- Request a signature on one PDF, or on many PDFs at once as a **batch** (Finance libraries only).
+- Choose approvers from the Approval Map, in signing order; show name, date/time and badge number with
+  each signature.
+- Place initial and signature boxes per page, on all pages, on a page range or on selected pages.
+- Optional **Approval Box** (with one-click **auto-fill** of the Finance approvers by role, including a
+  Remarks row), free text, QR code and "reviewers can download".
+- Cancel a request or a whole batch; **restore** a canceled request, **reopen** a rejected one, and
+  **resync** a request that got stuck; **manage approvers** who have not decided yet (change them, or
+  remove them on single documents; batch documents can only change approvers).
+- Every step asks for confirmation and explains what will happen.
 
-1.  **Clone the repository**:
-    ```bash
-    git clone <repository-url>
-    cd esign-spfx
-    ```
+**Approver**
+- Review Document form: sign with the saved specimen or draw, pen and text annotations, approval log.
+- Approve with an internal comment and an optional **remark printed in the Approval Box**.
+- Reject in two steps (reason, then confirmation).
+- **Batch tabs**: all documents of a batch waiting for the approver in one screen, one tab per document,
+  each decided on its own.
+- **Withdraw** their own rejection from My Approval History.
 
-2.  **Install dependencies**:
-    ```bash
-    npm install
-    ```
+**Tracking and integrity**
+- eSign Task List: My Active Requests, My Pending Tasks (with search), Finance batches for CC users,
+  My Approval History.
+- Document Tracker (by request code or QR code) and Document Integrity Checker (SHA-256 hash).
+- Signature Log with a plain-language explanation of every system cancel (what happened, what to
+  check, what to do next).
 
-3.  **Trust user-created certificate (for local development)**:
-    ```bash
-    npm run trust-dev-cert # If configured, otherwise typically 'gulp trust-dev-cert' is legacy. 
-    # For Heft projects, this is often handled differently or via 'heft trust-dev-cert' if available, 
-    # but strictly speaking 'npm install' might handle certificates if part of postinstall.
-    # Note: If 'gulp' is completely removed, certificate trust might be:
-    node node_modules/@microsoft/sp-build-web/lib/cert/cert.js 
-    # OR simply proceed if already trusted.
-    ```
+**Batch behaviour (Finance)**
+- A batch is sent **all or nothing**: every document is checked and prepared first; if one cannot be
+  processed, nothing is sent and the notice lists each problem with its fix.
+- Approvers of the next step get their tasks when all documents of the current step are decided.
+- Decisions are independent: rejecting one document does not cancel the others.
+- A document restored after the batch moved on **catches up** and rejoins the batch at the next open step.
 
-## 🛠️ Build & Development Commands (Heft & NPM)
+---
 
-This project uses **Heft** for building and bundling, not Gulp. We have configured **NPM aliases** for convenience.
+## Architecture
 
-| Task | NPM Command | Underlying Heft Command | Description |
-| :--- | :--- | :--- | :--- |
-| **Serve** | `npm run serve` | `heft start --clean` | Starts the local dev server. |
-| **Build (Dev)** | `npm run build` | `heft build --clean` | Builds the project in dev mode. |
-| **Build (Prod)** | `npm run build:ship` | `heft build --clean --production` | Builds optimized assets for release. |
-| **Package** | `npm run package` | `heft build ... && heft package-solution ...` | Builds and creates the `.sppkg` file. |
-| **Clean** | `npm run clean` | `heft clean` | Cleans build artifacts. |
-| **Test** | `npm run test` | `heft test --clean` | Runs unit tests. |
+| Part | Type | Used by | Role |
+| --- | --- | --- | --- |
+| `initiateEsign` | ListView Command Set | Requestor, admin | Library buttons: Request Signature, Request Signature (Batch), Signature Log, Canceled Request, Cancel Batch, Restore Request, Resync Request, Manage Approvers |
+| `initiateSignature` | Web part (page `RequestSignatures.aspx`) | Requestor | Configure approvers, boxes, approval box, text, QR; send the request |
+| `initiateEsignForm` | Form Customizer on the **Tasks** list | Approver | Review, sign, approve or reject; batch tabs |
+| `esignTaskList` | Web part | Everyone | Active requests, pending tasks, Finance batches (CC), approval history |
+| `documentTrackerEsign` | Web part | Everyone | Status and history by request code or QR |
+| `docIntegrityChecker` | Web part | Everyone | Verify a PDF against its stored hash |
+| `specimen` | Web part | Everyone | Signature and initial images, badge and phone number, WhatsApp opt-in |
+| Power Automate | 3 flows | System | Create tasks, move steps, send emails/reminders (see below) |
 
-## ⚙️ Configuration
+The SPFx solution writes the **Approvals Process** item and the approver decisions; the flows create
+every task and drive the steps. Both sides communicate through list columns, so the texts and markers
+listed under [Contracts between SPFx and the flows](#contracts-between-spfx-and-the-flows) must stay in sync.
 
-Before running or deploying, ensure the constants match your SharePoint environment.
-Update **`src/shared/constants.ts`** with your specific URLs and list names:
+---
 
-```typescript
-export const TENANT_DOMAIN = "https://yourtenant.sharepoint.com";
-export const SITES_ESIGN = "sites/YourSite";
-export const LIST_PROCESS = "Approvals Process";
-export const LIST_TASKS = "Tasks";
-export const LIST_ACTIVITY_LOG = "Activity Log";
-export const SITE_REDIRECT = "sites/YourSite";
-export const DATABASE_SPECIMEN = "Specimen";
-export const LIST_APPROVAL_MAP = "Approval Map";
-export const LIST_ACTIVE_SITES = "Active Sites";
-export const PAGE_INITIATE_ESIGN = "RequestSignatures.aspx";
-export const LIST_WHITELIST_WA = "Whitelist WA Notification";
-```
+## Prerequisites
 
-## 🗄 SharePoint Setup
- 
-You need to create the following Lists and Libraries in your SharePoint site.
- 
-### 1. 📂 Document Library: `Specimen`
-Stores user signature and initial images.
-*   **Name**: `Specimen` (URL: `/Specimen`)
-*   **Columns**: Standard Document Library columns.
-*   **Content**: Images should be named format: `{UserId}-signature.png` or `{UserId}-initial.png`.
- 
-### 2. 📋 List: `Approvals Process`
-Tracks the overall approval workflow for a document.
-*   **Name**: `Approvals Process` (or match your `LIST_PROCESS` constant)
-*   **Columns**:
-    *   `Title` (Text): Unique Code/Process Title.
-    *   `FileRef0` (Text): Server Relative URL of the PDF file.
-    *   `ProcessData` (Multiple lines of text - Plain text): JSON string containing signature placeholder coordinates and signer details.
-    *   `HashHex` (Text): Hash of the original PDF document for integrity checks.
-    *   `Status` (Text): Workflow status (e.g., "Pending", "Canceled").
-    *   `Notes` (Multiple lines of text): System or admin notes.
-    *   `Requestor` (Person or Group): The user who initiated the request.
- 
-### 3. ✅ List: `Tasks`
-Contains individual approval tasks assigned to users. This is where the Form Customizer is typically applied.
-*   **Name**: `Tasks` (or match your `LIST_TASKS` constant)
-*   **Columns**:
-    *   `Title` (Text): Task Title.
-    *   `ProcessID` (Lookup): Lookup to **Approvals Process** list (Select Title/ID).
-    *   `AssignedTo` (Person or Group): The approver(s) for this task.
-    *   `Status` (Text): Task status (e.g., "Pending", "Approved", "Rejected", "Expired", "Canceled").
-    *   `StepApprover` (Number): Step sequence number.
-    *   `TotalApprover` (Number): Total number of steps/approvers.
-    *   `Comments` (Multiple lines of text): Approver's comments.
-    *   `ResponseData` (Multiple lines of text): JSON data containing client info (IP, Agent).
-    *   `executedById` (Person or Group): The actual user who executed the action (in case of delegation or admin override).
- 
-### 4. 📜 List: `Activity Log`
-Audit log for all actions taken.
-*   **Name**: `Activity Log` (or match your `LIST_ACTIVITY_LOG` constant)
-*   **Columns**:
-    *   `Activity` (Text): Description of the action (e.g., "Approved Document1.pdf").
-    *   `UserId` (Person or Group): The user who performed the action.
-    *   `ProcessTitle` (Text): Title of the related process.
+- SharePoint Online tenant with an App Catalog
+- **SPFx** 1.22.2, **Node.js** >= 22.14.0 < 23, **PnPjs** 4.x
+- Power Automate (SharePoint and Office 365 Outlook connectors)
+- PnP PowerShell (to associate the Form Customizer)
 
-### 5. 🗺️ List: `Approval Map`
-Mapping configuration for approval routing.
-*   **Name**: `Approval Map` (or match your `LIST_APPROVAL_MAP` constant)
-*   **Columns**:
-    *   `Title` (Text): Role Name or Description (e.g., "Manager", "Director").
-    *   `Official` (Person or Group): The primary approver for this role.
-    *   `onBehalf` (Person or Group - Allow Multiple): Users authorized to approve on behalf of the Official.
+---
 
-### 6. 🌐 List: `Active Sites`
-Registry of active sites where the eSign solution is enabled.
-*   **Name**: `Active Sites` (or match your `LIST_ACTIVE_SITES` constant)
-*   **Columns**:
-    *   `Title` (Text): Server relative URL of the site/subsite (e.g., `/sites/HR`).
-    *   `statusSites` (Choice): "Active" or "Inactive". Only "Active" sites are processed.
-    *   `allDirectory` (Choice): "True" or "False". If "True", all libraries in the site are enabled.
-    *   `directoryContainers` (Text): Semicolon-separated list of document library names (e.g., `Documents; Contracts`) to enable if `allDirectory` is "False".
-
-### 7. 📱 List: `Whitelist WA Notification`
-Phone numbers whitelisted for WhatsApp notifications.
-*   **Name**: `Whitelist WA Notification` (or match your `LIST_WHITELIST_WA` constant)
-*   **Columns**:
-    *   `Title` (Text): Standard Title column (Optional/Default).
-    *   `Email` (Person or Group): **Mandatory**. The user to be notified. Enforce unique values if possible.
-    *   `Phone Number` (Text): **Mandatory**. Internal name `Phone_x0020_Number`. Stores the mobile number.
-    *   `Status` (Choice): **Mandatory**. Options: `Active`, `Inactive`. Default: `Inactive`.
-
-## 🔗 Associating the Form Customizer
-
-After deploying the solution (or for testing), you must associate the **Tasks** list forms with the SPFx Form Customizer component. You can do this easily using **PnP PowerShell**.
-
-1.  **Connect to your site**:
-    ```powershell
-    Connect-PnPOnline -Url "https://yourtenant.sharepoint.com/sites/YourSite" -Interactive
-    ```
-
-2.  **Verify your List Content Type**:
-    ```powershell
-    Get-PnPContentType -List "Tasks" | Select-Object Name, StringId
-    # Note the ID for "Item" (usually starts with 0x0100...)
-    ```
-
-3.  **Associate the Component**:
-    Run the following script to force the New, Edit, and Display forms to use the SPFx component.
-
-    ```powershell
-    # 1. Define the Component ID (from manifest)
-    $formCustomizerId = "c87d879a-9cb0-467b-81c0-34ce5b484d18"
-
-    # 2. Update the "Item" Content Type on the "Tasks" list
-    Set-PnPContentType -List "Tasks" -Identity "Item" `
-        -NewFormClientSideComponentId $formCustomizerId `
-        -EditFormClientSideComponentId $formCustomizerId `
-        -DisplayFormClientSideComponentId $formCustomizerId
-    ```
-
-4.  **Verify**:
-    If successful, navigating to a Task item (New/Edit/View) should now render using the custom SPFx form.
-
-## 📂 Project Structure
-
-The project follows a modular structure to separate concerns and promote reuse:
-
-```
-src/
-├── common/                     # Shared code, configuration, and utilities
-│   ├── assets/                 # Static assets (e.g., pdf.worker.min.js)
-│   ├── models/                 # Shared Interfaces and Types
-│   ├── services/               # Business Logic Services (EsignDataService, UserService, etc.)
-│   ├── utils/                  # Helper utilities (CanvasUtils, PdfUtils, etc.)
-│   ├── constants.ts            # Site URLs, List Names, Settings
-│   └── pnpjsConfig.ts          # PnP JS Initialization
-│
-├── extensions/                 # SPFx Extensions
-│   ├── initiateEsign/          # ListView Command Set (Context menu actions)
-│   └── initiateEsignForm/      # Form Customizer for the 'Tasks' list
-│
-└── webparts/                   # SPFx Web Parts
-    ├── docIntegrityChecker/    # Web Part to validate document hash/integrity
-    ├── documentTrackerEsign/   # Web Part to track document status
-    ├── esignTaskList/          # Web Part for managing eSign tasks
-    ├── initiateSignature/      # Web Part to start the workflow (upload/select PDF)
-    └── specimen/               # Web Part for managing user signatures/initials
-```
-
-## 🏃‍♂️ Running the Project
-
-To start the local development server:
+## Getting started
 
 ```bash
+git clone <repository-url>
+cd E-sign-B-Simple
+npm install
 npm run serve
 ```
 
-For the Form Customizer, you may need to use specific debug query parameters to test against a live list item:
-`?debug=true&noredir=true&debugManifestsFile=https://localhost:4321/temp/manifests.js&loadSPFX=true`
+This project builds with **Heft** (no Gulp).
 
-## 🚢 Deployment
+| Task | Command | Runs |
+| --- | --- | --- |
+| Serve | `npm run serve` | `heft start --clean` |
+| Build (dev) | `npm run build` | `heft build --clean` |
+| Build (prod) | `npm run build:ship` | `heft build --clean --production` |
+| Package | `npm run package` | production build + `heft package-solution --production` |
+| Clean | `npm run clean` | `heft clean` |
+| Test | `npm run test` | `heft test --clean` |
 
-1.  **Bundle and Package**:
-    ```bash
-    npm run package
-    ```
-    *(This runs `heft build --clean --production` and then `heft package-solution --production`)*
+To debug the Form Customizer against a live task item, append
+`?debug=true&noredir=true&debugManifestsFile=https://localhost:4321/temp/manifests.js&loadSPFX=true`.
 
-2.  **Upload**: Upload the `.sppkg` file from `sharepoint/solution` to your App Catalog.
-3.  **Deploy**: Deploy the app and ensure it is installed on the target site.
+---
+
+## Configuration
+
+All environment settings are in **`src/common/constants.ts`**.
+
+| Constant | Meaning |
+| --- | --- |
+| `TENANT_DOMAIN` | e.g. `https://<tenant>.sharepoint.com` |
+| `SITES_ESIGN` | Site holding the eSign lists, e.g. `sites/ESign` |
+| `SITE_REDIRECT` | Document site (DMS); also where users return after an action |
+| `LIST_FINANCE_PATHS` | Libraries that get Finance features (batch, Cancel Batch, Approval Box) |
+| `FIN_CC_ROLE` | Approval Map role whose users see Finance batches read-only |
+| `LIST_PROCESS`, `LIST_TASKS`, `LIST_ACTIVITY_LOG`, `LIST_APPROVAL_MAP`, `LIST_ACTIVE_SITES`, `LIST_WHITELIST_WA`, `LIST_BATCH_NOTIFICATIONS`, `DATABASE_SPECIMEN` | List and library names |
+| `PAGE_INITIATE_ESIGN` | Page hosting the Request Signature web part |
+| `REMARKS_MAX_LENGTH` | Longest approver remark (300) |
+| `SYSTEM_CANCEL_PREFIX`, `BATCH_ROLLBACK_NOTE`, `FLOW_NOT_FOUND_NOTE`, `RESTORED_TASK_PREFIX` | Texts shared with the flows (see contracts) |
+| `RESTORE_WAIT_MINUTES` | Wait after a cancel/reject before it can be undone (lets the flows finish) |
+
+**eSign admin**: site collection admins and anyone who can manage the eSign site (site owners). Admins
+can restore, reopen and resync any request, not only their own.
+
+---
+
+## SharePoint setup
+
+Create these in the eSign site (`SITES_ESIGN`) unless noted. Column names are internal names.
+
+### `Approvals Process` (list)
+One item per request.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `Title` | Text | Request code, e.g. `REQ-ESIGN-…` |
+| `FileRef0` | Text | Server-relative URL of the PDF |
+| `ProcessData` | Multi-line text (plain) | JSON: approvers (`ProcessSignature`), boxes, `RemarksArea` |
+| `HashHex` | Text | SHA-256 of the current PDF (updated on every approval) |
+| `Status` | Choice | `Processing`, `Approved`, `Rejected`, `Canceled`, `Expired` |
+| `Notes` | Multi-line text | Cancel reason, reject reason (see contracts) |
+| `Requestor` | Person | |
+| `UserNotif` | Multi-line text | Approver emails |
+| `isDownloadable` | Text | `true` / `false` |
+| `BatchId`, `BatchMode` | Text | Set for batch requests (`BatchMode = AllOrNothing`) |
+| `RemarksData` | Multi-line text | Where the next approval-box remark is printed |
+| `Rejectedby` | Text | Written by the Approver flow |
+
+### `Tasks` (list)
+One item per approver step; the Form Customizer is attached to this list.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `Title` | Text | |
+| `ProcessID` | Lookup → Approvals Process | |
+| `AssignedTo` | Person (multi) | Approver and their delegates |
+| `Secretary` | Person (multi) | Can view, cannot decide |
+| `Status` | Choice | `Pending`, `Approved`, `Rejected`, `Canceled`, `Expired` |
+| `StepApprover`, `TotalApprover` | Number | |
+| `Comments` | Multi-line text | Approver comment, reject reason, `Restored:` marker |
+| `ResponseData` | Multi-line text | JSON client info and `decidedOn` (decision time) |
+| `executedById` | Person | Who actually decided (delegation) |
+| `ReminderSent` | Number | Reminder counter; also touched by Resync/auto-heal |
+| `Requestor`, `DocumentID` | Text | Written by the flows |
+
+### `Batch Notifications` (list)
+Markers the flows use to send each batch email once: `<BatchId>` (initiate summary sent),
+`<BatchId>#S<step>` (step closed), `<BatchId>#DONE` (batch finished). Columns: `Title`, `BatchId`,
+`InitiateSent` (Choice Yes/No), `FailedSent` (Choice Yes/No). Duplicates are tolerated: the item with the
+lowest ID wins.
+
+### Other lists
+| List | Columns |
+| --- | --- |
+| `Activity Log` | `Activity` (Text), `UserId` (Person), `ProcessTitle` (Text) |
+| `Approval Map` | `Title`, `Role` (Text, e.g. `FIN_TREASURY_SIGN`, `FIN_CC`), `Official` (Person), `onBehalf` (Person, multi), `Secretary` (Person, multi) |
+| `Active Sites` | `Title` (site URL, e.g. `/sites/DMS`), `statusSites` (Active/Inactive), `allDirectory` (True/False), `directoryContainers` (libraries separated by `;`) |
+| `Whitelist WA Notification` | `Email` (Person), `PhoneNumber`, `BadgeNumber`, `Status` (Active/Inactive). The flows read the phone as `Phone_x0020_Number`: keep the internal names consistent |
+| `Specimen` (library) | Images named `{UserId}-signature.png` and `{UserId}-initial.png` |
+
+**Document libraries** (DMS): a `SignStatus` (or `Sign Status`) text column shows the current state
+(`At <approver>`, `Waiting for batch - next: <approver>`, `Approved`, `Rejected`, `Canceled`). The flow
+account needs access to every library it serves.
+
+---
+
+## Power Automate flows
+
+The flow exports are kept outside the repository (they contain tenant addresses). Import them with
+**Import package (Legacy) → Update** onto the existing flows.
+
+| Flow | Trigger | Responsibilities |
+| --- | --- | --- |
+| **Initiate** | Approvals Process item created or modified | New request: grant approvers access to the PDF, create the first task, set SignStatus, send the email (batch: one summary per approver). Canceled request: notify the requestor, cancel the last task |
+| **Approver** | Tasks item created or modified | Approved: next task (single) or wait for the batch step; last step completes the request. Rejected: mark the request rejected. Batch step gate: create next-step tasks once a step is decided, catch-up path for documents that rejoin a closed step, summary and final emails. Restored task: SignStatus and notification |
+| **Reminder** | Every hour | Daily reminders for pending tasks (batch: one summary per approver), cancel only on a real 404 of the PDF, **auto-heal**: pushes stuck batch documents again. Document IDs listed in the `Reminder_DocID_Dikecualikan` action get per-document reminders instead of the batch summary |
+
+### Contracts between SPFx and the flows
+
+| What | Written by | Read by | Meaning |
+| --- | --- | --- | --- |
+| `Notes` starting with `System Canceled:` | SPFx, flows | Initiate flow, SPFx | System cancel (system email; Signature Log explains it; may be restorable) |
+| `Notes` containing `BatchRollback` | SPFx | Initiate and Approver flows | Batch submit rolled back: no cancel email, not counted as a step decision |
+| `Notes` = `Canceled: batch canceled by requestor` | SPFx (Cancel Batch) | Approver flow | Whole batch canceled: no "batch finished" email |
+| Task `Comments` starting with `Restored:` | SPFx (restore/withdraw/reopen) | Approver flow | Set SignStatus and notify once, then renamed `Restored (notified):` |
+| `ResponseData.decidedOn` | SPFx, Reminder flow | SPFx | Real decision time (Modified changes when a task is touched) |
+| `ReminderSent` + 1 on an approved task | SPFx (Resync), Reminder flow (auto-heal) | Approver flow | Re-runs the flow for that approval, which creates a missing next task |
+
+---
+
+## Associating the Form Customizer
+
+```powershell
+Connect-PnPOnline -Url "https://<tenant>.sharepoint.com/sites/ESign" -Interactive
+Get-PnPContentType -List "Tasks" | Select-Object Name, StringId
+
+$formCustomizerId = "c87d879a-9cb0-467b-81c0-34ce5b484d18"
+Set-PnPContentType -List "Tasks" -Identity "Item" `
+    -NewFormClientSideComponentId $formCustomizerId `
+    -EditFormClientSideComponentId $formCustomizerId `
+    -DisplayFormClientSideComponentId $formCustomizerId
+```
+
+Opening a task (new, edit or view) should now show the Review Document form.
+
+---
+
+## Deployment
+
+1. Bump the version in `config/package-solution.json` (solution and feature).
+2. `npm run package`, then upload `sharepoint/solution/*.sppkg` to the App Catalog and deploy it.
+   Re-upload whenever the command set manifest changes (new library buttons).
+3. Import the three flows with **Update**.
+4. Ask users to refresh (Ctrl+F5).
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | What to do |
+| --- | --- | --- |
+| Request is `Processing` but nobody has a task | A flow stopped before creating the next task | Select the file → **Resync Request** (or wait for the Reminder auto-heal, hourly) |
+| SignStatus `Waiting for batch - next: …` for a long time | Other documents of the batch are still at that step | Normal; Resync says so. If the rest of the batch is already done, Resync pushes it |
+| "Canceled by the system" | Document changed, moved or not accessible | Open the Signature Log for what to check; once the file is back unchanged, **Restore Request** |
+| Approver sees "Document Cannot Be Opened" | No access to the PDF or the eSign lists, or the file moved | Check access and location; the request is **not** canceled |
+| Library buttons missing | Site/library not active, or old package cached | Check `Active Sites`; redeploy the package and refresh |
+| Batch request "Batch file list not found" | Batch page opened in another tab | Start again from the library in the same tab |
+
+---
+
+## Project structure
+
+```
+src/
+├── common/
+│   ├── components/      # Shared UI: ConfirmDialog, BatchNotice, TabCarousel
+│   ├── models/          # IEsignState, IBatchTabs
+│   ├── services/        # EsignDataService, ApprovalService, WhitelistService, UserService,
+│   │                    # RestoreService, ResyncService, ApproverChangeService
+│   ├── utils/           # PdfUtils, GridBoxLayout, BatchTabUtils, BatchErrors, CancelReasons,
+│   │                    # DecisionTime, PersonMatch, HashHelper, QrCodeHelper, ...
+│   ├── constants.ts     # Environment settings and texts shared with the flows
+│   └── pnpjsConfig.ts
+├── extensions/
+│   ├── initiateEsign/       # Command set + dialogs (confirmation, notices, signature log, manage approvers)
+│   └── initiateEsignForm/   # Review Document form, batch tabs, approve/reject dialogs, remarks
+└── webparts/
+    ├── initiateSignature/   # Request Signature page (single and batch)
+    ├── esignTaskList/       # Task list, approval history
+    ├── documentTrackerEsign/
+    ├── docIntegrityChecker/
+    └── specimen/
+```

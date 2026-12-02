@@ -32,4 +32,5 @@ export const LIST_BATCH_NOTIFICATIONS = "Batch Notifications";
 export const RESTORED_TASK_PREFIX = "Restored:";
 // Minutes to wait after a cancel or reject before it can be undone, so a flow run still busy with
 // that cancel or reject cannot overwrite the restore.
-export const RESTORE_WAIT_MINUTES = 2;export const LIST_WHITELIST_WA = "Whitelist WA Notification";
+export const RESTORE_WAIT_MINUTES = 2;
+export const LIST_WHITELIST_WA = "Whitelist WA Notification";
