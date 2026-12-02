@@ -1,5 +1,6 @@
 import { FormDisplayMode } from "@microsoft/sp-core-library";
 import { FormCustomizerContext } from "@microsoft/sp-listview-extensibility";
+import { IBatchTab, ITabNotice } from "./IBatchTabs";
 
 /**
  * Annotation mode type - re-exported for convenience
@@ -90,6 +91,39 @@ export interface IGridBox {
     /** Values typed on the dotted lines in the title area: left, middle (after the colon) and right */
     fillIns?: [string, string, string];
     cells: IGridBoxCell[];
+    /** Adds a "Remarks:" row under the cells where approvers' optional remarks are printed */
+    remarks?: boolean;
+}
+
+/**
+ * Remarks area of an approval box, stored in ProcessData at initiation (RemarksArea).
+ * Left/Top/Width/Height are percentages (0-100) of the visual page; FontSize is in PDF points.
+ */
+export interface IRemarksArea {
+    PageNo: number;
+    Left: number;
+    Top: number;
+    Width: number;
+    Height: number;
+    FontSize: number;
+}
+
+/** One approver remark, printed in the remarks area (or on a continuation page when it is full). */
+export interface IRemarkEntry {
+    label: string;      // approval-box cell of the approver, e.g. "Treasury" ('' when unknown)
+    name: string;
+    date: string;       // dd/mm/yy
+    text: string;
+}
+
+/** Where the next remark goes; stored as JSON in the Process list column RemarksData. */
+export interface IRemarksState {
+    /** Lines used in the approval-box remarks area */
+    mainLinesUsed: number;
+    /** 1-based number of the current continuation page, once the area is full */
+    annexPage?: number;
+    annexLinesUsed?: number;
+    entries: IRemarkEntry[];
 }
 
 /**
@@ -124,6 +158,8 @@ export interface IInitiateEsignFormState {
 
     // Reject Dialog State
     isRejectDialogOpen?: boolean;
+    /** Second step of reject: "Reject this document?" with the reason, before anything is written */
+    isRejectConfirmOpen?: boolean;
     rejectComment?: string;
     rejectCommentError?: string;
     isSuccessDialogOpen?: boolean;
@@ -166,6 +202,13 @@ export interface IInitiateEsignFormState {
 
     isApproveDialogOpen?: boolean;
     approveComment?: string;
+    /** Optional remark printed in the approval-box remarks area on approval */
+    approveRemarks?: string;
+    approveRemarksError?: string;
+    /** Remarks area of the request (ProcessData); undefined hides the Remarks field */
+    remarksArea?: IRemarksArea;
+    /** Approval-box cell of the approver, printed in front of their remark */
+    remarksLabel?: string;
     isLogDialogOpen?: boolean;
 
     // File Not Found Dialog State
@@ -175,6 +218,19 @@ export interface IInitiateEsignFormState {
     // Download
     isDownloadable?: boolean;
 
-    // Secretary 
+    // Secretary
     isSecretaryOnly?: boolean;
+
+    // FIN_CC viewer: the document is shown view-only (no signing, annotating or decisions)
+    isCcViewer?: boolean;
+
+    // Batch approval tabs (all undefined for single documents)
+    batchTabs?: IBatchTab[];          // set only when batch mode is on (length > 1)
+    activeTaskId?: number;
+    batchMode?: string;               // BatchMode of the batch, e.g. 'AllOrNothing'
+    isTabStatusChecking?: boolean;    // a returning tab's task and process status is being re-read
+    tabNotice?: ITabNotice;           // inline message for the active tab
+    isBatchStepDialogOpen?: boolean;
+    batchStepMessage?: string;
+    isBatchDecisionError?: boolean;   // "{fileName}: the decision was not saved." is shown; tab switching and toolbar wait for its dismissal
 }

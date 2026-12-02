@@ -23,6 +23,7 @@ import { getSP } from '../../../common/pnpjsConfig';
 import { EsignDataService } from '../../../common/services/EsignDataService';
 import { generatePDFHash } from '../../../common/utils/HashHelper';
 import { TENANT_DOMAIN, SITES_ESIGN } from '../../../common/constants';
+import { decisionTime } from '../../../common/utils/DecisionTime';
 
 const iconClass = mergeStyles({
     fontSize: 50,
@@ -270,7 +271,7 @@ const DocIntegrityChecker: React.FC<IDocIntegrityCheckerProps> = (props) => {
                         totalSteps: t.TotalApprover,
                         status: t.Status,
                         createdOn: t.Created,
-                        completedOn: (t.Status === 'Approved' || t.Status === 'Rejected') ? t.Modified : null,
+                        completedOn: decisionTime(t) || null,
                         comments: t.Comments
                     };
               });

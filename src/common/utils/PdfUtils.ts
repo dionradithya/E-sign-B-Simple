@@ -1,10 +1,17 @@
 import { PDFDocument, rgb, degrees, PDFPage, BlendMode, StandardFonts, PDFFont, RGB } from 'pdf-lib';
-import { IGridBox, IPathAnnotation, ISignaturePlaceholder, ITextAnnotation } from '../models/IEsignState';
-import { GRID_BOX_COLORS, computeGridBoxLayout, dotLeader, fitTextSize, toWinAnsiText } from './GridBoxLayout';
+import { IGridBox, IPathAnnotation, IRemarkEntry, IRemarksArea, IRemarksState, ISignaturePlaceholder, ITextAnnotation } from '../models/IEsignState';
+import { GRID_BOX_COLORS, computeGridBoxLayout, dotLeader, fitTextSize, toWinAnsiText, remarksLineBaselines, wrapText, formatRemarkPrefix, REMARKS_LINE_HEIGHT, REMARKS_LABEL_GAP } from './GridBoxLayout';
 
 /** Free text: CSS line-height used by the preview, and where the first baseline sits below the top (in em) */
 export const FREE_TEXT_LINE_HEIGHT = 1.2;
 export const FREE_TEXT_BASELINE = 0.94;
+
+/** Remarks continuation page: A4 portrait, margins and font size in points */
+const ANNEX_PAGE_SIZE: [number, number] = [595.28, 841.89];
+const ANNEX_MARGIN = 50;
+const ANNEX_FONT_SIZE = 10;
+/** Indent of a remark's wrapped lines, in multiples of the font size */
+const REMARK_INDENT = 1.2;
 
 export class PdfUtils {
 
@@ -17,7 +24,8 @@ export class PdfUtils {
         paths: IPathAnnotation[],
         texts: ITextAnnotation[],
         placeholders: ISignaturePlaceholder[],
-        burnSignatures: boolean
+        burnSignatures: boolean,
+        beforeSave?: (pdfDoc: PDFDocument) => Promise<void>
     ): Promise<Blob> {
         if (!fileUrl) throw new Error("File URL is missing");
 
@@ -216,9 +224,118 @@ export class PdfUtils {
             }
         }
 
+        // 5. Extra content written into the same save (e.g. the approver's remark)
+        if (beforeSave) await beforeSave(pdfDoc);
+
         const pdfBytes = await pdfDoc.save();
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         return new Blob([pdfBytes as any], { type: 'application/pdf' });
+    }
+
+    /**
+     * Remarks area of the first grid box that has a remarks row, for ProcessData.RemarksArea: the writing area
+     * in percent of the visual page and the remark font size in points (the same values drawGridBoxes used for
+     * the dotted guide lines). Undefined when no box has remarks.
+     */
+    public static getRemarksArea(pdfDoc: PDFDocument, boxes: IGridBox[]): IRemarksArea | undefined {
+        const pages = pdfDoc.getPages();
+        const b = boxes.filter(box => box.remarks && box.page >= 1 && box.page <= pages.length)[0];
+        if (!b) return undefined;
+
+        const { visualWidth, visualHeight } = this._getVisualSize(pages[b.page - 1]);
+        const bw = (b.width / 100) * visualWidth;
+        const bh = (b.height / 100) * visualHeight;
+        const R = computeGridBoxLayout(bw, bh, b.rows, b.cols, true).remarks;
+        if (!R) return undefined;
+
+        return {
+            PageNo: b.page,
+            Left: b.x + (R.area.x / bw) * b.width,
+            Top: b.y + (R.area.y / bh) * b.height,
+            Width: (R.area.width / bw) * b.width,
+            Height: (R.area.height / bh) * b.height,
+            FontSize: R.fontSize
+        };
+    }
+
+    /**
+     * Writes one approver remark into the loaded PDF and returns the new remarks state (the input is not changed).
+     * Lines go into the approval-box remarks area while the whole remark fits. When it does not, a
+     * "(continued on page N)" note is written at the right of the "Remarks:" label and the remark goes on a
+     * "Remarks (continued)" page appended at the end; another page is appended when that one is full.
+     */
+    public static async writeRemark(
+        pdfDoc: PDFDocument,
+        area: IRemarksArea,
+        state: IRemarksState,
+        entry: IRemarkEntry,
+        processTitle: string
+    ): Promise<IRemarksState> {
+        const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+        const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+        const color = this._hexToRgb(GRID_BOX_COLORS.text);
+        const next: IRemarksState = { ...state, entries: state.entries.concat([entry]) };
+
+        const prefix = toWinAnsiText(formatRemarkPrefix(entry.label, entry.name));
+        const body = toWinAnsiText(entry.text.trim());
+        const layout = (width: number, size: number): string[] =>
+            wrapText(body, width - bold.widthOfTextAtSize(prefix, size), width - size * REMARK_INDENT, size, (t, s) => font.widthOfTextAtSize(t, s));
+
+        // Draws the remark's lines; `place` gives the visual left and baseline of line i
+        const drawLines = (lines: string[], size: number, place: (i: number) => { x: number; baseline: number }, page: PDFPage): void => {
+            lines.forEach((text, i) => {
+                const { x, baseline } = place(i);
+                if (i === 0) {
+                    this._drawVisualText(page, prefix, x, baseline, size, bold, color);
+                    this._drawVisualText(page, text, x + bold.widthOfTextAtSize(prefix, size), baseline, size, font, color);
+                } else {
+                    this._drawVisualText(page, text, x + size * REMARK_INDENT, baseline, size, font, color);
+                }
+            });
+        };
+
+        // 1. Approval-box remarks area, while no continuation page exists yet
+        const pages = pdfDoc.getPages();
+        const areaPage = area.PageNo >= 1 && area.PageNo <= pages.length ? pages[area.PageNo - 1] : undefined;
+        if (areaPage && !state.annexPage) {
+            const { visualWidth, visualHeight } = this._getVisualSize(areaPage);
+            const ax = (area.Left / 100) * visualWidth;
+            const ay = (area.Top / 100) * visualHeight;
+            const size = area.FontSize;
+            const baselines = remarksLineBaselines((area.Height / 100) * visualHeight, size);
+            // Text sits on the dotted guide line, like the fill-in values in the title area
+            const lineAt = (i: number): { x: number; baseline: number } => ({ x: ax, baseline: ay + baselines[i] - size * 0.3 });
+            const lines = layout((area.Width / 100) * visualWidth, size);
+
+            if (state.mainLinesUsed + lines.length <= baselines.length) {
+                drawLines(lines, size, i => lineAt(state.mainLinesUsed + i), areaPage);
+                return { ...next, mainLinesUsed: state.mainLinesUsed + lines.length };
+            }
+            // Right of the "Remarks:" label (its baseline sits REMARKS_LABEL_GAP above the writing area)
+            const note = toWinAnsiText(`(continued on page ${pages.length + 1})`);
+            const noteX = ax + (area.Width / 100) * visualWidth - font.widthOfTextAtSize(note, size);
+            this._drawVisualText(areaPage, note, noteX, ay - size * REMARKS_LABEL_GAP, size, font, color);
+        }
+
+        // 2. Continuation page(s)
+        const lineH = ANNEX_FONT_SIZE * REMARKS_LINE_HEIGHT;
+        const capacity = Math.floor((ANNEX_PAGE_SIZE[1] - ANNEX_MARGIN * 2 - ANNEX_FONT_SIZE * 3) / lineH);
+        const lines = layout(ANNEX_PAGE_SIZE[0] - ANNEX_MARGIN * 2, ANNEX_FONT_SIZE);
+        let annexPage = next.annexPage;
+        let used = next.annexLinesUsed || 0;
+        if (!annexPage || annexPage > pdfDoc.getPageCount() || used + lines.length > capacity) {
+            const page = pdfDoc.addPage(ANNEX_PAGE_SIZE);
+            const titleSize = ANNEX_FONT_SIZE * 1.4;
+            page.drawText(toWinAnsiText(`Remarks (continued) - ${processTitle}`), {
+                x: ANNEX_MARGIN, y: ANNEX_PAGE_SIZE[1] - ANNEX_MARGIN - titleSize, size: titleSize, font: bold, color
+            });
+            annexPage = pdfDoc.getPageCount();
+            used = 0;
+        }
+        const page = pdfDoc.getPages()[annexPage - 1];
+        const top = ANNEX_MARGIN + ANNEX_FONT_SIZE * 3;
+        drawLines(lines, ANNEX_FONT_SIZE, i => ({ x: ANNEX_MARGIN, baseline: top + (used + i + 1) * lineH }), page);
+        return { ...next, annexPage, annexLinesUsed: used + lines.length };
     }
 
     /**
@@ -248,7 +365,7 @@ export class PdfUtils {
             const by = (b.y / 100) * visualHeight;
             const bw = (b.width / 100) * visualWidth;
             const bh = (b.height / 100) * visualHeight;
-            const L = computeGridBoxLayout(bw, bh, b.rows, b.cols);
+            const L = computeGridBoxLayout(bw, bh, b.rows, b.cols, !!b.remarks);
 
             // Helpers taking coordinates relative to the box's top-left corner
             const rect = (x: number, y: number, w: number, h: number, color: RGB): void => {
@@ -317,6 +434,16 @@ export class PdfUtils {
                     centeredText(cell.footer, L.colW * c, L.colW, r.bottom - r.headerH * 0.35);
                 }
             });
+
+            // 6. Remarks row: divider, "Remarks:" label and dotted guide lines approvers' remarks are written on
+            if (L.remarks) {
+                const R = L.remarks;
+                line(0, R.top, bw, R.top);
+                text('Remarks:', L.padX, R.labelBaseline, R.labelSize, textColor);
+                remarksLineBaselines(R.area.height, R.fontSize).forEach(baseline => {
+                    text(dotLeader(R.area.width, R.fontSize, measure), R.area.x, R.area.y + baseline, R.fontSize, textColor);
+                });
+            }
         });
     }
 

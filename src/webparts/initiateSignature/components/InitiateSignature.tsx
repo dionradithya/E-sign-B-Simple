@@ -7,6 +7,8 @@ import '@pnp/sp/webs';
 import '@pnp/sp/files';
 import '@pnp/sp/lists';
 import '@pnp/sp/items';
+import '@pnp/sp/security';
+import { PermissionKind } from '@pnp/sp/security';
 import PdfViewer, { ISignaturePlaceholder } from './PdfViewer';
 import Sidebar, { IApprover } from './Sidebar';
 import { TouchDragProvider } from './TouchDragContext';
@@ -16,14 +18,27 @@ import { generatePDFHash } from '../../../common/utils/HashHelper';
 import { PDFDocument, rgb } from 'pdf-lib';
 import { generateQrCodeImageBytes } from '../../../common/utils/QrCodeHelper';
 import { PdfUtils } from '../../../common/utils/PdfUtils';
-import { IGridBox, ITextAnnotation } from '../../../common/models/IEsignState';
-import { DEFAULT_GRID_BOX_CELLS, DEFAULT_GRID_BOX_TITLE, GRID_BOX_CELL_ROLES } from '../../../common/utils/GridBoxLayout';
+import { IGridBox, IRemarksArea, ITextAnnotation } from '../../../common/models/IEsignState';
+import { DEFAULT_GRID_BOX_CELLS, DEFAULT_GRID_BOX_TITLE, GRID_BOX_CELL_ROLES, remarksRowRatio } from '../../../common/utils/GridBoxLayout';
 import { resolveRoleRow, computeCellPlaceholderRects, recomputeAnchoredPlaceholders } from './approvalBoxAutoFill';
 import { WhitelistService } from '../../../common/services/WhitelistService';
 import "bootstrap/dist/css/bootstrap.min.css";
 import { sanitizeApproverName, getEncodedFolderUrl, generateBatchId, isFinancePath } from '../../../common/utils/helper';
-import { Dialog, DialogType, DialogFooter, PrimaryButton } from '@fluentui/react';
-import { LIST_PROCESS, LIST_ACTIVITY_LOG, TENANT_DOMAIN, SITES_ESIGN, SITE_REDIRECT } from '../../../common/constants';
+import { Dialog, DialogType, DialogFooter, PrimaryButton, DefaultButton } from '@fluentui/react';
+import { LIST_PROCESS, LIST_TASKS, LIST_ACTIVITY_LOG, TENANT_DOMAIN, SITES_ESIGN, SITE_REDIRECT, BATCH_ROLLBACK_NOTE } from '../../../common/constants';
+import { IBatchIssue, IBatchNotice, explainSpError, readBatchFileRefs } from '../../../common/utils/BatchErrors';
+import { BatchNoticeBody } from '../../../common/components/BatchNotice';
+import { ConfirmDialog } from '../../../common/components/ConfirmDialog';
+import { BatchDocStrip, IBatchDocTab } from './BatchDocStrip';
+
+/** A batch notice on screen, with the actions its footer offers. */
+interface IBatchNoticeState {
+    notice: IBatchNotice;
+    /** Documents the "Remove from batch" button takes out */
+    removeRefs?: string[];
+    /** Shows "Back to library" instead of continuing on this page */
+    backToLibrary?: boolean;
+}
 
 /**
  * Parameters for createProcessForDocument — the reusable per-document creation routine shared by
@@ -48,6 +63,18 @@ interface ICreateProcessParams {
     batch?: { batchId: string; batchMode: string };
 }
 
+/** A request built in memory by prepareProcessForDocument, not yet written to SharePoint. */
+interface IPreparedProcess {
+    fileRef: string;
+    title: string;
+    /** The file as it is now in the library (used to undo the stamp if a batch stops) */
+    originalBlob: Blob;
+    /** Stamped PDF to upload; undefined when nothing is drawn on the document */
+    stampedBlob?: Blob;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    listProcessPayload: any;
+}
+
 /**
  * A single document being configured in batch mode. Each descriptor keeps its own approvers and
  * placeholders so every document is configured independently before the all-or-nothing submit.
@@ -59,9 +86,13 @@ interface IBatchDocument {
     fileUrl: string | undefined;
     approvers: IApprover[];
     placeholders: ISignaturePlaceholder[];
+    gridBoxes: IGridBox[];
+    texts: ITextAnnotation[];
     reviewerCanDownload: boolean;
     embedQrCode: boolean;
     loaded: boolean;
+    /** Why this document cannot be sent (failed to load, or already has an active request) */
+    issue?: IBatchIssue;
 }
 
 const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
@@ -99,7 +130,11 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
     // holding a URI-encoded JSON array of server-relative URLs (see FEAT-001 findings). If present
     // and it parses to an array of >=1 strings we enter batch mode; otherwise the single-file path
     // below behaves exactly as before.
+    // The batch command normally stores the list in sessionStorage and passes only its key
+    // (`batchKey`), so a batch has no size limit; `fileRefs` is the fallback when storage is blocked.
+    const batchKeyParam = queryParams.get('batchKey');
     const batchFileRefs = React.useMemo<string[] | null>(() => {
+        if (batchKeyParam) return readBatchFileRefs(batchKeyParam) || null;
         const raw = queryParams.get('fileRefs');
         if (!raw) return null;
         try {
@@ -114,6 +149,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
     const isBatchMode = !!batchFileRefs;
+    // Opened with a batch key whose list is gone (link opened in another tab, or browser data cleared)
+    const batchListMissing = !!batchKeyParam && !batchFileRefs;
 
     // CHANGE 5 (FEAT-002): the Approval Box section is Finance-only. "Finance" is a document
     // LIBRARY under /sites/DMS, so the SITE url in `source` (e.g. https://.../sites/DMS) never
@@ -132,13 +169,54 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
     // Per-document batch state: each document keeps its own approvers/placeholders.
     const [batchDocs, setBatchDocs] = useState<IBatchDocument[]>([]);
     const [activeDocIndex, setActiveDocIndex] = useState<number>(0);
-    const [batchValidationMessage, setBatchValidationMessage] = useState<string | null>(null);
+    const [batchNotice, setBatchNotice] = useState<IBatchNoticeState | null>(null);
+    // "Send signature request?" confirmation, shown after validation passes
+    const [sendConfirmOpen, setSendConfirmOpen] = useState<boolean>(false);
     const [batchDialogVisible, setBatchDialogVisible] = useState<boolean>(false);
+    // Documents waiting for "Remove from batch?" confirmation
+    const [removeConfirmRefs, setRemoveConfirmRefs] = useState<string[] | null>(null);
+
+    /** Folder of the batch documents in the library (where the requestor came from). */
+    const libraryUrl = (): string => {
+        const first = batchFileRefs && batchFileRefs[0];
+        return (first && getEncodedFolderUrl(first, window.location.origin)) || sourcePage || `${TENANT_DOMAIN}/${SITE_REDIRECT}`;
+    };
+
+    /** Takes documents out of the batch (e.g. ones that failed to load); with none left, goes back to the library. */
+    const removeBatchDocs = (refs: string[]): void => {
+        const drop = new Set(refs);
+        const remaining = batchDocs.filter(d => !drop.has(d.fileRef));
+        batchDocs.forEach(d => { if (drop.has(d.fileRef) && d.fileUrl) URL.revokeObjectURL(d.fileUrl); });
+        setBatchNotice(null);
+        if (remaining.length === 0) {
+            window.location.href = libraryUrl();
+            return;
+        }
+        setBatchDocs(remaining);
+        setActiveDocIndex(0);
+    };
+
+    // Batch link without its file list: explain instead of silently redirecting.
+    useEffect(() => {
+        if (!batchListMissing) return;
+        setBatchNotice({
+            backToLibrary: true,
+            notice: {
+                title: 'Batch file list not found',
+                summary: 'This page was opened without the list of batch documents. This happens when the batch link is opened in a new tab or window, or after the browser data was cleared.',
+                steps: [
+                    'Click Back to library.',
+                    'Select the files or folder again and click Request Signature (Batch).',
+                    'Stay in the same browser tab until the request is sent: do not copy the link to another tab or window.'
+                ]
+            }
+        });
+    }, [batchListMissing]);
 
     // Single-document fetch effect. Skipped entirely in batch mode so there is zero behavior
     // change for the single flow (and so the no-fileRef redirect does not fire during a batch).
     useEffect(() => {
-        if (isBatchMode) {
+        if (isBatchMode || batchListMissing) {
             return;
         }
         if (!fileRef) {
@@ -240,9 +318,44 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             setLoading(true);
             try {
                 const sp: SPFI = getSP(context, sourcePage || undefined);
+                const spEsign: SPFI = getSP(context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
 
                 const docs: IBatchDocument[] = await Promise.all(batchFileRefs.map(async (ref): Promise<IBatchDocument> => {
                     const fileName = ref.substring(ref.lastIndexOf('/') + 1);
+                    const failed = (issue: IBatchIssue): IBatchDocument => ({
+                        fileRef: ref,
+                        fileName,
+                        blob: undefined,
+                        fileUrl: undefined,
+                        approvers: [],
+                        placeholders: [],
+                        gridBoxes: [],
+                        texts: [],
+                        reviewerCanDownload: true,
+                        embedQrCode: true,
+                        loaded: false,
+                        issue
+                    });
+
+                    // Same rule as the single flow: a document with a running request cannot get a second one
+                    try {
+                        const active: { Title?: string }[] = await spEsign.web.lists.getByTitle(LIST_PROCESS).items
+                            .select('Title')
+                            .filter(`FileRef0 eq '${ref.replace(/'/g, "''")}' and Status eq 'Processing'`)
+                            .top(1)();
+                        if (active.length > 0) {
+                            return failed({
+                                name: fileName,
+                                cause: `This document already has an active signature request${active[0].Title ? ` (${active[0].Title})` : ''}.`,
+                                solution: 'Remove it from this batch. To restart it, first cancel the active request with Canceled Request in the library.'
+                            });
+                        }
+                    } catch (checkErr) {
+                        console.error(`[InitiateSignature] Active request check failed for ${ref}`, checkErr);
+                        const why = explainSpError(checkErr, 'request');
+                        return failed({ name: fileName, cause: `Could not check whether this document already has an active request. ${why.cause}`, solution: why.solution });
+                    }
+
                     try {
                         const fileObj = sp.web.getFileByServerRelativePath(ref);
                         const blob = await fileObj.getBlob();
@@ -254,30 +367,60 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                             fileUrl: url,
                             approvers: [],
                             placeholders: [],
+                            gridBoxes: [],
+                            texts: [],
                             reviewerCanDownload: true,
                             embedQrCode: true,
                             loaded: true
                         };
                     } catch (docErr) {
                         console.error(`[InitiateSignature] Failed to load batch document ${ref}`, docErr);
-                        return {
-                            fileRef: ref,
-                            fileName,
-                            blob: undefined,
-                            fileUrl: undefined,
-                            approvers: [],
-                            placeholders: [],
-                            reviewerCanDownload: true,
-                            embedQrCode: true,
-                            loaded: false
-                        };
+                        const why = explainSpError(docErr, 'file');
+                        return failed({ name: fileName, cause: why.cause, solution: why.solution });
                     }
                 }));
 
                 setBatchDocs(docs);
                 setActiveDocIndex(0);
+
+                // Tell the requestor at once which documents cannot be sent, instead of only at submit
+                const withIssues = docs.filter(d => d.issue);
+                if (withIssues.length === docs.length) {
+                    setBatchNotice({
+                        backToLibrary: true,
+                        notice: {
+                            title: 'No document in this batch can be sent',
+                            summary: `None of the ${docs.length} selected document(s) can be used. The cause and fix are shown for each one.`,
+                            issues: withIssues.map(d => d.issue as IBatchIssue),
+                            steps: ['Fix the causes shown above.', 'Go back to the library, select the files again and click Request Signature (Batch).']
+                        }
+                    });
+                } else if (withIssues.length > 0) {
+                    setBatchNotice({
+                        removeRefs: withIssues.map(d => d.fileRef),
+                        notice: {
+                            title: `${withIssues.length} of ${docs.length} documents cannot be sent`,
+                            summary: 'These documents cannot be part of the batch yet. The other documents loaded normally.',
+                            issues: withIssues.map(d => d.issue as IBatchIssue),
+                            steps: [
+                                `Click the Remove button below to continue with the other ${docs.length - withIssues.length} document(s), and send these later.`,
+                                'Or fix the causes shown above, go back to the library and select the files again.'
+                            ]
+                        }
+                    });
+                }
             } catch (err) {
                 console.error('[InitiateSignature] Error loading batch documents', err);
+                const why = explainSpError(err, 'file');
+                setBatchNotice({
+                    backToLibrary: true,
+                    notice: {
+                        title: 'Batch documents could not be loaded',
+                        summary: why.cause,
+                        steps: [why.solution, 'Go back to the library, select the files again and click Request Signature (Batch).'],
+                        detail: why.detail
+                    }
+                });
             } finally {
                 setLoading(false);
             }
@@ -308,6 +451,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
         }
         setApprovers(doc.approvers);
         setPlaceholders(doc.placeholders);
+        setGridBoxes(doc.gridBoxes);
+        setTexts(doc.texts);
         setReviewerCanDownload(doc.reviewerCanDownload);
         setEmbedQrCode(doc.embedQrCode);
         setFileBlob(doc.blob || null);
@@ -332,15 +477,16 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             const doc = prev[activeDocIndex];
             if (!doc) return prev;
             if (doc.approvers === approvers && doc.placeholders === placeholders &&
+                doc.gridBoxes === gridBoxes && doc.texts === texts &&
                 doc.reviewerCanDownload === reviewerCanDownload && doc.embedQrCode === embedQrCode) {
                 return prev;
             }
             const next = prev.slice();
-            next[activeDocIndex] = { ...doc, approvers, placeholders, reviewerCanDownload, embedQrCode };
+            next[activeDocIndex] = { ...doc, approvers, placeholders, gridBoxes, texts, reviewerCanDownload, embedQrCode };
             return next;
         });
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [approvers, placeholders, reviewerCanDownload, embedQrCode]);
+    }, [approvers, placeholders, gridBoxes, texts, reviewerCanDownload, embedQrCode]);
 
     // TEMPORARY
     useEffect(() => {
@@ -651,7 +797,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
         const id = `grid-${Date.now()}-${Math.random()}`;
         const width = 32;
-        const height = 25;
+        // Taller than the plain box by the remarks row, so the cells keep the same size
+        const height = Math.round(25 / (1 - remarksRowRatio(2)));
         const box: IGridBox = {
             id,
             page: getTargetPage(),
@@ -663,7 +810,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             cols: 2,
             title: DEFAULT_GRID_BOX_TITLE,
             fillIns: ['', '', ''],
-            cells: DEFAULT_GRID_BOX_CELLS.map(c => ({ ...c }))
+            cells: DEFAULT_GRID_BOX_CELLS.map(c => ({ ...c })),
+            remarks: true
         };
 
         const newApprovers: IApprover[] = [];
@@ -818,8 +966,14 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
     // Reusable per-document creation routine shared by the single-flow save and the batch loop.
     // When `params.batch` is undefined the LIST_PROCESS payload is byte-for-byte identical to the
     // original single-document save; when provided it ALSO stamps BatchId/BatchMode on the item.
-    const createProcessForDocument = async (params: ICreateProcessParams): Promise<void> => {
-        const { fileRef: docFileRef, fileBlob: docBlob, approvers: docApprovers, placeholders: docPlaceholders, gridBoxes: docGridBoxes, texts: docTexts, reviewerCanDownload: docReviewerCanDownload, embedQrCode: docEmbedQrCode, currentUserId, spDoc, spList, batch } = params;
+    /**
+     * Builds everything a request needs without writing to SharePoint: the stamped PDF (approval box,
+     * texts, QR code), its hash and the Approvals Process payload. A batch prepares every document
+     * first, so a broken PDF stops the batch before anything is written.
+     */
+    const prepareProcessForDocument = async (params: ICreateProcessParams): Promise<IPreparedProcess> => {
+        const { fileRef: docFileRef, fileBlob: docBlob, approvers: docApprovers, placeholders: docPlaceholders, gridBoxes: docGridBoxes, texts: docTexts, reviewerCanDownload: docReviewerCanDownload, embedQrCode: docEmbedQrCode, currentUserId, batch } = params;
+        let stampedBlob: Blob | undefined;
 
         // Generate Title ESIN-ddmmyy
         const now = new Date();
@@ -834,6 +988,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
         // Embed Grid Boxes, Texts & Barcode Logic Start
         let finalBlobToHash = docBlob;
+        // Where approvers' remarks are printed (approval box with a remarks row); saved in ProcessData
+        let remarksArea: IRemarksArea | undefined;
         const docTextsToDraw = docTexts.filter(t => t.text.trim());
         if (docEmbedQrCode || docGridBoxes.length > 0 || docTextsToDraw.length > 0) {
             try {
@@ -843,6 +999,7 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
                 // 2. Draw optional grid boxes and free texts (no-ops when arrays are empty)
                 await PdfUtils.drawGridBoxes(pdfDoc, docGridBoxes);
+                remarksArea = PdfUtils.getRemarksArea(pdfDoc, docGridBoxes);
                 await PdfUtils.drawFreeTexts(pdfDoc, docTextsToDraw);
 
                 if (docEmbedQrCode) {
@@ -890,15 +1047,10 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                     }
                 } // end if embedQrCode
 
-                // 4. Save and Overwrite SharePoint File
+                // 4. Save in memory; the SharePoint file is overwritten later by uploadPreparedFile
                 const modifiedPdfBytes = await pdfDoc.save();
                 finalBlobToHash = new Blob([modifiedPdfBytes as unknown as BlobPart], { type: 'application/pdf' });
-
-                // In @pnp/sp, setContentChunked usually takes a Blob or Stream
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                await spDoc.web.getFileByServerRelativePath(docFileRef).setContentChunked(finalBlobToHash as any, {
-                    progress: (data) => console.log("Upload progress:", data.stage, data.offset)
-                });
+                stampedBlob = finalBlobToHash;
 
             } catch (embedError) {
                 console.error("Failed to embed grid boxes / texts / QR code", embedError);
@@ -932,6 +1084,13 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             const authorizedApprovers = mapItem ? mapItem.AuthorizedApprovers : "";
             const secretaries = mapItem ? mapItem.Secretaries : "";
 
+            // Approval-box cell of the approver (its signature slot first), printed in front of their remark
+            const anchored = appPlaceholders
+                .filter(p => p.gridBoxId !== undefined && p.cellIndex !== undefined)
+                .sort((a, b) => (a.type === 'signature' ? 0 : 1) - (b.type === 'signature' ? 0 : 1))[0];
+            const anchorBox = anchored ? docGridBoxes.find(b => b.id === anchored.gridBoxId) : undefined;
+            const anchorCell = anchorBox && anchored ? anchorBox.cells[anchored.cellIndex as number] : undefined;
+
             return {
                 userId: approver.id,
                 displayNameApprover: approver.displayName,
@@ -939,7 +1098,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                 badgeNumberApprover: approver.badgeNumber || "",
                 authorizedApprovers: authorizedApprovers,
                 secretaries: secretaries,
-                Placeholder: placeholderPayload
+                Placeholder: placeholderPayload,
+                RemarksLabel: anchorCell ? anchorCell.footer.trim() || undefined : undefined
             };
         });
 
@@ -954,7 +1114,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             hashHex: hashHex,
             fileRef: docFileRef,
             status: "Processing",
-            ProcessSignature: processSignature
+            ProcessSignature: processSignature,
+            RemarksArea: remarksArea
         };
 
         const jsonString = JSON.stringify(payload);
@@ -978,18 +1139,61 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             listProcessPayload.BatchMode = batch.batchMode;
         }
 
-        // Save to LIST_PROCESS list
-        await spList.web.lists.getByTitle(LIST_PROCESS).items.add(listProcessPayload);
+        return { fileRef: docFileRef, title: payload.title, originalBlob: docBlob, stampedBlob, listProcessPayload };
+    };
 
-        // Save to LIST_ACTIVITY_LOG
-        await spList.web.lists.getByTitle(LIST_ACTIVITY_LOG).items.add({
-            Activity: "Initiated Signature Request",
-            UserIdId: currentUserId,
-            ProcessTitle: payload.title
+    /** Overwrites the SharePoint file with the stamped PDF (no-op when nothing was stamped). */
+    const uploadPreparedFile = async (prepared: IPreparedProcess, spDoc: SPFI): Promise<void> => {
+        if (!prepared.stampedBlob) return;
+        // In @pnp/sp, setContentChunked usually takes a Blob or Stream
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        await spDoc.web.getFileByServerRelativePath(prepared.fileRef).setContentChunked(prepared.stampedBlob as any, {
+            progress: (data) => console.log("Upload progress:", data.stage, data.offset)
         });
     };
 
-    const handleSaveWorkflow = async (): Promise<void> => {
+    /** Creates the Approvals Process item (this starts the Power Automate flow); returns its ID. */
+    const addPreparedProcess = async (prepared: IPreparedProcess, spList: SPFI): Promise<number> => {
+        let added;
+        try {
+            added = await spList.web.lists.getByTitle(LIST_PROCESS).items.add(prepared.listProcessPayload);
+        } catch (addErr) {
+            // "Invalid text value": a value is longer than a single-line text column allows (255 characters)
+            const message = addErr instanceof Error ? addErr.message : String(addErr);
+            if (message.indexOf('Invalid text value') !== -1) {
+                const tooLong = Object.keys(prepared.listProcessPayload)
+                    .filter(key => key !== 'ProcessData' && typeof prepared.listProcessPayload[key] === 'string' && prepared.listProcessPayload[key].length > 255)
+                    .map(key => `${key} (${prepared.listProcessPayload[key].length} characters)`);
+                if (tooLong.length > 0) {
+                    console.error("Approvals Process values longer than 255 characters:", tooLong, prepared.listProcessPayload);
+                    throw new Error(`The request could not be saved: ${tooLong.join(', ')} exceeds 255 characters. Ask the administrator to change this Approvals Process column to "Multiple lines of text".`);
+                }
+            }
+            throw addErr;
+        }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const data = (added && (added as any).data) || added;
+        return data && typeof data.Id === 'number' ? data.Id : 0;
+    };
+
+    const addPreparedActivity = async (prepared: IPreparedProcess, spList: SPFI, currentUserId: number): Promise<void> => {
+        await spList.web.lists.getByTitle(LIST_ACTIVITY_LOG).items.add({
+            Activity: "Initiated Signature Request",
+            UserIdId: currentUserId,
+            ProcessTitle: prepared.title
+        });
+    };
+
+    /** Single flow: prepare the document in memory, then write it (file, Process item, Activity Log). */
+    const createProcessForDocument = async (params: ICreateProcessParams): Promise<void> => {
+        const prepared = await prepareProcessForDocument(params);
+        await uploadPreparedFile(prepared, params.spDoc);
+        await addPreparedProcess(prepared, params.spList);
+        await addPreparedActivity(prepared, params.spList, params.currentUserId);
+    };
+
+    /** @param confirmed true once the requestor confirmed in the "Send signature request?" dialog */
+    const handleSaveWorkflow = async (confirmed: boolean = false): Promise<void> => {
         if (!fileMetadata || !fileBlob) return;
 
         // Validation: Check if all approvers have at least one box
@@ -1010,6 +1214,10 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
         // Clear validation if passed
         setValidationTriggered(false);
+        if (!confirmed) {
+            setSendConfirmOpen(true);
+            return;
+        }
         setIsSaving(true);
 
         try {
@@ -1053,7 +1261,8 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
 
         } catch (err) {
             console.error("Error processing workflow:", err);
-            alert("Error processing workflow. Check console.");
+            const detail = err instanceof Error && err.message.indexOf('exceeds 255 characters') !== -1 ? `\n\n${err.message}` : '';
+            alert(`Error processing workflow. Check console.${detail}`);
         } finally {
             setIsSaving(false);
         }
@@ -1063,32 +1272,241 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
     // document, all sharing one BatchId with BatchMode='AllOrNothing'. The existing Power Automate
     // flow triggers on item-created in LIST_PROCESS, so each created item fires its own initiate
     // email automatically — no email code is added here.
-    const handleBatchSubmit = async (): Promise<void> => {
+    /**
+     * Read-only check that a batch document can be sent right now: no active request on it, not
+     * checked out, and the requestor may edit it (the approval box and QR code are drawn into the file).
+     */
+    const checkBatchDocument = async (doc: IBatchDocument, spDoc: SPFI, spList: SPFI): Promise<IBatchIssue | undefined> => {
+        const name = doc.fileName;
+        try {
+            const active: { Title?: string }[] = await spList.web.lists.getByTitle(LIST_PROCESS).items
+                .select('Title')
+                .filter(`FileRef0 eq '${doc.fileRef.replace(/'/g, "''")}' and Status eq 'Processing'`)
+                .top(1)();
+            if (active.length > 0) {
+                return {
+                    name,
+                    cause: `This document already has an active signature request${active[0].Title ? ` (${active[0].Title})` : ''}. It may have been sent from another tab or by someone else.`,
+                    solution: 'Remove it from this batch, or first cancel the active request with Canceled Request in the library.'
+                };
+            }
+
+            const file = spDoc.web.getFileByServerRelativePath(doc.fileRef);
+            const info: { CheckOutType?: number } = await file.select('CheckOutType')();
+            if (info.CheckOutType !== undefined && info.CheckOutType !== 2) { // 2 = not checked out
+                let who = '';
+                try {
+                    const byUser: { CheckedOutByUser?: { Title?: string } } = await file.select('CheckedOutByUser/Title').expand('CheckedOutByUser')();
+                    who = byUser.CheckedOutByUser?.Title || '';
+                } catch { /* the name is optional */ }
+                return {
+                    name,
+                    cause: `The file is checked out${who ? ` by ${who}` : ''}, so the approval box and QR code cannot be added to it.`,
+                    solution: `Check the file in${who ? `, or ask ${who} to check it in` : ''}, then click Process Workflow again.`
+                };
+            }
+
+            try {
+                const item = await file.getItem();
+                if (!(await item.currentUserHasPermissions(PermissionKind.EditListItems))) {
+                    return {
+                        name,
+                        cause: 'You do not have permission to edit this file, so the approval box and QR code cannot be added to it.',
+                        solution: 'Ask the library owner for edit access to the file, or remove it from this batch.'
+                    };
+                }
+            } catch (permErr) {
+                console.warn(`[InitiateSignature] Permission check skipped for ${doc.fileRef}`, permErr);
+            }
+            return undefined;
+        } catch (err) {
+            console.error(`[InitiateSignature] Batch check failed for ${doc.fileRef}`, err);
+            const why = explainSpError(err, 'file');
+            return { name, cause: why.cause, solution: why.solution };
+        }
+    };
+
+    /** Cancels any Pending task of the given processes (best effort; failures are only logged). */
+    const cancelRollbackTasks = async (processIds: number[], spList: SPFI): Promise<void> => {
+        if (processIds.length === 0) return;
+        try {
+            const filter = `(${processIds.map(id => `ProcessID/Id eq ${id}`).join(' or ')}) and Status eq 'Pending'`;
+            const tasks: { Id: number }[] = await spList.web.lists.getByTitle(LIST_TASKS).items.select('Id').filter(filter).top(5000)();
+            for (const t of tasks) {
+                try {
+                    await spList.web.lists.getByTitle(LIST_TASKS).items.getById(t.Id).update({ Status: 'Canceled', Comments: BATCH_ROLLBACK_NOTE });
+                } catch (taskErr) {
+                    console.warn(`[InitiateSignature] Could not cancel rollback task ${t.Id}`, taskErr);
+                }
+            }
+        } catch (err) {
+            console.warn('[InitiateSignature] Could not read rollback tasks', err);
+        }
+    };
+
+    /**
+     * Writes a checked batch: uploads every stamped file, then creates every Process item, then the
+     * Activity Log entries. If an upload or item fails, what was written is undone (files restored,
+     * created requests canceled) so no document is left half-sent. Returns a notice on failure.
+     */
+    const commitBatch = async (prepared: IPreparedProcess[], docs: IBatchDocument[], spDoc: SPFI, spList: SPFI, currentUserId: number): Promise<IBatchNotice | undefined> => {
+        const nameOf = (p: IPreparedProcess): string => (docs.find(d => d.fileRef === p.fileRef) || { fileName: p.fileRef }).fileName;
+        const uploaded: IPreparedProcess[] = [];
+
+        /** Puts the original content back into every stamped file; returns the names that failed. */
+        const restoreFiles = async (): Promise<string[]> => {
+            const failed: string[] = [];
+            for (const p of uploaded) {
+                try {
+                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                    await spDoc.web.getFileByServerRelativePath(p.fileRef).setContentChunked(p.originalBlob as any, {});
+                } catch (restoreErr) {
+                    console.error(`[InitiateSignature] Could not restore ${p.fileRef}`, restoreErr);
+                    failed.push(nameOf(p));
+                }
+            }
+            return failed;
+        };
+        const restoreNote = (failed: string[]): string => uploaded.length === 0
+            ? ''
+            : failed.length === 0
+                ? ` The ${uploaded.length} file(s) already stamped were restored to their original content.`
+                : ` ${failed.length} file(s) could not be restored and still carry the approval box or QR code: ${failed.join(', ')}. Restore them from the file's Version History in the library.`;
+
+        // a) Stamped files (no request exists yet, so restoring the files undoes everything)
+        for (const p of prepared) {
+            try {
+                await uploadPreparedFile(p, spDoc);
+                if (p.stampedBlob) uploaded.push(p);
+            } catch (uploadErr) {
+                console.error(`[InitiateSignature] Upload failed for ${p.fileRef}`, uploadErr);
+                const why = explainSpError(uploadErr, 'file');
+                const failedRestore = await restoreFiles();
+                return {
+                    title: 'Batch not sent',
+                    summary: `Nothing was sent: "${nameOf(p)}" could not be saved.${restoreNote(failedRestore)}`,
+                    issues: [{ name: nameOf(p), cause: why.cause, solution: why.solution }],
+                    steps: ['Fix the cause shown above.', 'Click Process Workflow again.'],
+                    detail: why.detail
+                };
+            }
+        }
+
+        // b) Process items (each starts the approval flow); on failure cancel the ones already created
+        const created: { id: number; name: string }[] = [];
+        for (const p of prepared) {
+            try {
+                created.push({ id: await addPreparedProcess(p, spList), name: nameOf(p) });
+            } catch (addErr) {
+                console.error(`[InitiateSignature] Creating the request failed for ${p.fileRef}`, addErr);
+                const why = explainSpError(addErr, 'request');
+                // The Notes marker tells the Initiate flow this is a system rollback (see BATCH_ROLLBACK_NOTE)
+                const notCanceled: string[] = [];
+                for (const c of created) {
+                    const item = spList.web.lists.getByTitle(LIST_PROCESS).items.getById(c.id);
+                    try {
+                        await item.update({ Status: 'Canceled', Notes: BATCH_ROLLBACK_NOTE });
+                    } catch {
+                        try { await item.update({ Status: 'Canceled' }); } catch { notCanceled.push(c.name); }
+                    }
+                }
+                // The flow may already have created a first task; cancel it so it does not stay Pending
+                await cancelRollbackTasks(created.map(c => c.id), spList);
+                const failedRestore = await restoreFiles();
+                return {
+                    title: 'Batch not sent',
+                    summary: `The request for "${nameOf(p)}" could not be created, so the whole batch was stopped.` +
+                        (created.length > 0
+                            ? ` The ${created.length - notCanceled.length} request(s) created just before were canceled at once, so nobody can sign them.`
+                            : '') +
+                        (notCanceled.length > 0 ? ` These could not be canceled: ${notCanceled.join(', ')}. Cancel them with Canceled Request in the library.` : '') +
+                        restoreNote(failedRestore),
+                    issues: [{ name: nameOf(p), cause: why.cause, solution: why.solution }],
+                    steps: ['Fix the cause shown above.', 'Click Process Workflow again.'],
+                    detail: why.detail
+                };
+            }
+        }
+
+        // c) Activity Log: the requests already exist, so a failure here is only logged
+        for (const p of prepared) {
+            try {
+                await addPreparedActivity(p, spList, currentUserId);
+            } catch (logErr) {
+                console.warn(`[InitiateSignature] Activity Log entry failed for ${p.fileRef}`, logErr);
+            }
+        }
+        return undefined;
+    };
+
+    /**
+     * Takes a document out of the batch before sending: it gets no request and its file is not touched (stamps are only
+     * written on send). The live edits of the active document are kept; at least one document stays.
+     */
+    const removeBatchDoc = (index: number): void => {
+        const doc = batchDocs[index];
+        if (!doc || isSaving || batchDocs.length <= 1) return;
+        if (!confirm(`Remove "${doc.fileName}" from this batch?\n\nNo signature request will be sent for it, and the file itself is not changed.`)) return;
+
+        const nextActive = index < activeDocIndex ? activeDocIndex - 1 : Math.min(activeDocIndex, batchDocs.length - 2);
+        setBatchDocs(prev => {
+            const removed = prev[index];
+            if (removed && removed.fileUrl) URL.revokeObjectURL(removed.fileUrl);
+            return prev
+                .map((d, i) => i === activeDocIndex ? { ...d, approvers, placeholders, gridBoxes, texts, reviewerCanDownload, embedQrCode } : d)
+                .filter((_, i) => i !== index);
+        });
+        setActiveDocIndex(nextActive);
+        setBatchNotice(null); // a notice may point at a document number that has just shifted
+    };
+
+    /** @param confirmed true once the requestor confirmed in the "Send signature request?" dialog */
+    const handleBatchSubmit = async (confirmed: boolean = false): Promise<void> => {
         // Compose the authoritative document list by folding the live editing state into the active
         // document (the write-back effect is async and may not have flushed the latest keystroke).
         const docs = batchDocs.map((d, i) => i === activeDocIndex
-            ? { ...d, approvers, placeholders, reviewerCanDownload, embedQrCode }
+            ? { ...d, approvers, placeholders, gridBoxes, texts, reviewerCanDownload, embedQrCode }
             : d);
 
         // Validation: every document must have loaded, have >=1 approver, and every approver in a
         // document must have >=1 placeholder box (same rule the single flow enforces).
+        const incomplete = (summary: string, steps: string[]): void => setBatchNotice({ notice: { title: 'Batch incomplete', summary, steps } });
+
         for (let i = 0; i < docs.length; i++) {
             const doc = docs[i];
             if (!doc.loaded || !doc.blob) {
-                setBatchValidationMessage(`Document ${i + 1} ("${doc.fileName}") failed to load and cannot be submitted.`);
                 setActiveDocIndex(i);
+                setBatchNotice({
+                    removeRefs: docs.length > 1 ? [doc.fileRef] : undefined,
+                    notice: {
+                        title: 'Batch incomplete',
+                        summary: `Document ${i + 1} cannot be sent, so the batch was not sent.`,
+                        issues: [doc.issue || { name: doc.fileName, cause: 'The document did not load.', solution: 'Go back to the library and select the files again.' }],
+                        steps: docs.length > 1
+                            ? [
+                                'Fix the cause shown above, then start the batch again from the library.',
+                                `Or click Remove from batch to take this document out and send the other ${docs.length - 1} document(s) now. You will see what removing means before anything changes.`
+                            ]
+                            : ['Fix the cause shown above, then start the batch again from the library.']
+                    }
+                });
                 return;
             }
             if (doc.approvers.length === 0) {
-                setBatchValidationMessage(`Document ${i + 1} ("${doc.fileName}") has no approver. Add at least one approver.`);
                 setActiveDocIndex(i);
+                incomplete(`Document ${i + 1} ("${doc.fileName}") has no approver.`, [
+                    'This document is now open. In Workflow Setup, search and add at least one approver.',
+                    'Click Process Workflow again.'
+                ]);
                 return;
             }
-            const missingBox = doc.approvers.some(a => !doc.placeholders.some(p => p.approverId === a.id));
-            if (missingBox) {
-                const missing = doc.approvers.filter(a => !doc.placeholders.some(p => p.approverId === a.id)).map(a => a.displayName);
-                setBatchValidationMessage(`Document ${i + 1} ("${doc.fileName}"): One or more approvers are missing a specimen box${missing.length ? ` (${missing.join(', ')})` : ''}. Make sure every approver has an initial or signature box.`);
+            const missing = doc.approvers.filter(a => !doc.placeholders.some(p => p.approverId === a.id)).map(a => a.displayName);
+            if (missing.length > 0) {
                 setActiveDocIndex(i);
+                incomplete(`Document ${i + 1} ("${doc.fileName}"): ${missing.length} approver(s) have no initial or signature box: ${missing.join(', ')}.`, [
+                    'This document is now open. For each approver listed, click Initial or Signature to add a box, then drag it to the right place.',
+                    'Click Process Workflow again.'
+                ]);
                 return;
             }
         }
@@ -1101,11 +1519,19 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
         const offending = docs.findIndex((d, idx) => idx > 0 && seq(d) !== first);
         if (offending !== -1) {
             setActiveDocIndex(offending);
-            setBatchValidationMessage(`Approver order must be the same across all documents in a batch. Document ${offending + 1} ("${docs[offending].fileName}") has a different approver order (or a different set of approvers) than Document 1. Please make the approver order identical across all documents before processing.`);
+            incomplete(`All documents in a batch need the same approvers, in the same order. Document ${offending + 1} ("${docs[offending].fileName}") differs from Document 1.`, [
+                `This document is now open. Make its approver list match Document 1: add or remove approvers, and use Move Up / Move Down to fix the order.`,
+                'If this document really needs different approvers, send it in a separate request instead.',
+                'Click Process Workflow again.'
+            ]);
             return;
         }
 
-        setBatchValidationMessage(null);
+        setBatchNotice(null);
+        if (!confirmed) {
+            setSendConfirmOpen(true);
+            return;
+        }
         setIsSaving(true);
 
         try {
@@ -1124,35 +1550,72 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             const batchId = generateBatchId();
             const batchMode = "AllOrNothing";
 
-            // Create one item per document. If a document's creation throws mid-loop we surface the
-            // error and stop. NOTE: distributed rollback of already-created items is OUT OF SCOPE —
-            // the all-or-nothing enforcement happens in the approval flow (a reject fails the batch),
-            // not by deleting Process items here.
-            for (let i = 0; i < docs.length; i++) {
-                const doc = docs[i];
+            // All or nothing: the batch is sent only when every document can be processed.
+            // Step 1 checks and prepares every document without writing anything.
+            const prepared: IPreparedProcess[] = [];
+            const problems = new Map<string, IBatchIssue>();
+            for (const doc of docs) {
+                const problem = await checkBatchDocument(doc, spDoc, spList);
+                if (problem) {
+                    problems.set(doc.fileRef, problem);
+                    continue;
+                }
                 try {
-                    await createProcessForDocument({
+                    prepared.push(await prepareProcessForDocument({
                         fileRef: doc.fileRef,
                         fileBlob: doc.blob as Blob,
                         approvers: doc.approvers,
                         placeholders: doc.placeholders,
-                        // Batch documents do not track per-document grid boxes / free texts
-                        // (IBatchDocument has no such fields), so none are embedded for batch items.
-                        // Pass empty arrays to satisfy the helper.
-                        gridBoxes: [],
-                        texts: [],
+                        // Each batch document carries its own grid boxes (Approval Box) / free texts
+                        // so they are embedded into that document's PDF, same as the single flow.
+                        gridBoxes: doc.gridBoxes,
+                        texts: doc.texts,
                         reviewerCanDownload: doc.reviewerCanDownload,
                         embedQrCode: doc.embedQrCode,
                         currentUserId: currentUser.Id,
                         spDoc: spDoc,
                         spList: spList,
                         batch: { batchId, batchMode }
+                    }));
+                } catch (prepErr) {
+                    console.error(`[InitiateSignature] Could not prepare ${doc.fileRef}`, prepErr);
+                    problems.set(doc.fileRef, {
+                        name: doc.fileName,
+                        cause: 'The PDF could not be processed (the approval box, text or QR code could not be drawn on it). The file may be damaged or password-protected.',
+                        solution: 'Open the PDF to check it, save it again as a normal PDF without a password, upload it to the library, then start the batch again.'
                     });
-                } catch (docErr) {
-                    console.error(`[InitiateSignature] Batch creation failed on document ${i + 1} (${doc.fileRef})`, docErr);
-                    setBatchValidationMessage(`Batch failed while creating document ${i + 1} ("${doc.fileName}"). ${i} document(s) were already created and are NOT rolled back. Check the console.`);
-                    return;
                 }
+            }
+
+            // Show the problems on the document tabs (and clear ones fixed since the last attempt)
+            setBatchDocs(prev => prev.map(d => d.loaded ? { ...d, issue: problems.get(d.fileRef) } : d));
+            if (problems.size > 0) {
+                const n = problems.size;
+                const canRemove = n < docs.length;
+                const firstBad = docs.findIndex(d => problems.has(d.fileRef));
+                if (firstBad !== -1) setActiveDocIndex(firstBad);
+                setBatchNotice({
+                    removeRefs: canRemove ? Array.from(problems.keys()) : undefined,
+                    notice: {
+                        title: 'Batch not sent',
+                        summary: `Nothing was sent. ${n} of ${docs.length} document(s) cannot be processed, and a batch is only sent when every document can be.`,
+                        issues: Array.from(problems.values()),
+                        steps: canRemove
+                            ? [
+                                'Fix the cause shown for each document, then click Process Workflow again.',
+                                `Or click Remove to take ${n === 1 ? 'this document' : 'these documents'} out and send the other ${docs.length - n} document(s) now. You will see what removing means before anything changes.`
+                            ]
+                            : ['Fix the cause shown for each document, then click Process Workflow again.']
+                    }
+                });
+                return;
+            }
+
+            // Step 2: write. A failure here undoes what was written, so the batch is still all or nothing.
+            const outcome = await commitBatch(prepared, docs, spDoc, spList, currentUser.Id);
+            if (outcome) {
+                setBatchNotice({ notice: outcome });
+                return;
             }
 
             setHideDialog(true);
@@ -1160,7 +1623,15 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
             setBatchDialogVisible(true);
         } catch (err) {
             console.error("Error processing batch workflow:", err);
-            alert("Error processing batch workflow. Check console.");
+            const why = explainSpError(err, 'request');
+            setBatchNotice({
+                notice: {
+                    title: 'Batch not sent',
+                    summary: `The batch could not be started, so nothing was sent. ${why.cause}`,
+                    steps: [why.solution, 'Click Process Workflow again.'],
+                    detail: why.detail
+                }
+            });
         } finally {
             setIsSaving(false);
         }
@@ -1218,27 +1689,23 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                     {/* Batch navigation: lets the requestor switch between the N documents, each
                         configured independently. Rendered only in batch mode. */}
                     {isBatchMode && batchDocs.length > 0 && (
-                        <div className="p-2 border-bottom bg-white sticky-top shadow-sm d-flex flex-wrap align-items-center" style={{ zIndex: 10, gap: 6 }}>
-                            <span className="text-muted me-2" style={{ fontSize: 12 }}>
-                                Batch ({batchDocs.length} documents) — configuring {activeDocIndex + 1}
-                            </span>
-                            {batchDocs.map((d, i) => {
-                                const complete = d.loaded && d.approvers.length > 0 &&
-                                    d.approvers.every(a => d.placeholders.some(p => p.approverId === a.id));
-                                const isActive = i === activeDocIndex;
-                                return (
-                                    <button
-                                        key={d.fileRef}
-                                        type="button"
-                                        onClick={() => setActiveDocIndex(i)}
-                                        title={d.fileName}
-                                        className={`btn btn-sm ${isActive ? 'btn-primary' : (complete ? 'btn-success' : 'btn-outline-secondary')}`}
-                                        style={{ maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                                    >
-                                        {i + 1}. {d.fileName}{complete ? ' ✓' : ''}
-                                    </button>
-                                );
-                            })}
+                        <div className="sticky-top" style={{ zIndex: 10 }}>
+                            <BatchDocStrip
+                                activeIndex={activeDocIndex}
+                                onSelect={setActiveDocIndex}
+                                onRemove={removeBatchDoc}
+                                disabled={isSaving}
+                                docs={batchDocs.map((d): IBatchDocTab => {
+                                    const complete = d.loaded && d.approvers.length > 0 &&
+                                        d.approvers.every(a => d.placeholders.some(p => p.approverId === a.id));
+                                    return {
+                                        key: d.fileRef,
+                                        fileName: d.fileName,
+                                        status: d.issue ? 'Error' : complete ? 'Ready' : 'To do',
+                                        note: d.issue ? d.issue.cause : undefined
+                                    };
+                                })}
+                            />
                         </div>
                     )}
 
@@ -1278,7 +1745,7 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                         placeholders={placeholders}
                         onApproversChange={setApprovers}
                         onRemoveApprover={handleRemoveApprover}
-                        onSave={isBatchMode ? handleBatchSubmit : handleSaveWorkflow}
+                        onSave={() => { (isBatchMode ? handleBatchSubmit() : handleSaveWorkflow()).catch(console.error); }}
                         isSaving={isSaving}
                         fileLoaded={!!fileUrl}
                         validationTriggered={validationTriggered}
@@ -1425,24 +1892,102 @@ const InitiateSignature: React.FC<IInitiateSignatureProps> = (props) => {
                     </DialogFooter>
                 </Dialog>
 
-                {/* Batch Validation / Error Dialog */}
+                {/* Send confirmation: what is sent, to whom, and what happens after */}
+                {(() => {
+                    const hasStamps = isBatchMode
+                        ? batchDocs.some(d => d.gridBoxes.length > 0 || d.texts.length > 0 || d.embedQrCode)
+                        : gridBoxes.length > 0 || texts.length > 0 || embedQrCode;
+                    const message = isBatchMode
+                        ? `Are you sure you want to send ${batchDocs.length} document(s) for signature as one batch? They go to ${approvers.length} approver(s), who sign in this order:`
+                        : `Are you sure you want to send "${fileMetadata?.fileName || 'this document'}" for signature? It goes to ${approvers.length} approver(s), who sign in this order:`;
+                    const consequences = [
+                        ...(hasStamps ? ['The approval box, text and QR code you added are drawn permanently onto the PDF.'] : []),
+                        ...(isBatchMode ? [
+                            'Each document becomes its own request, linked in one batch.',
+                            'All documents are checked first. If any one of them cannot be processed, none is sent and you see which one and why.'
+                        ] : []),
+                        'The first approver receives the task right away.',
+                        isBatchMode
+                            ? 'After sending, it can only be stopped with Cancel Batch (all documents) or Canceled Request (one document) in the library.'
+                            : 'After sending, it can only be stopped with Canceled Request in the library.'
+                    ];
+                    return (
+                        <ConfirmDialog
+                            hidden={!sendConfirmOpen}
+                            title="Send signature request?"
+                            message={message}
+                            consequences={consequences}
+                            confirmText={isBatchMode ? `Yes, send ${batchDocs.length} document(s)` : 'Yes, send request'}
+                            cancelText="Back to editing"
+                            onCancel={() => setSendConfirmOpen(false)}
+                            onConfirm={() => {
+                                setSendConfirmOpen(false);
+                                (isBatchMode ? handleBatchSubmit(true) : handleSaveWorkflow(true)).catch(console.error);
+                            }}
+                        >
+                            <ol style={{ margin: 0, paddingLeft: 20 }}>
+                                {approvers.map(a => <li key={a.id}>{a.displayName}</li>)}
+                            </ol>
+                        </ConfirmDialog>
+                    );
+                })()}
+
+                {/* Batch notice: what failed, why, and how to fix it */}
                 <Dialog
-                    hidden={!batchValidationMessage}
-                    onDismiss={() => setBatchValidationMessage(null)}
+                    hidden={!batchNotice || !!removeConfirmRefs}
+                    onDismiss={() => { if (!batchNotice?.backToLibrary) setBatchNotice(null); }}
                     dialogContentProps={{
                         type: DialogType.normal,
-                        title: 'Batch Incomplete',
-                        subText: batchValidationMessage || ''
+                        title: batchNotice?.notice.title
                     }}
                     modalProps={{
-                        isBlocking: false,
-                        styles: { main: { maxWidth: 450 } }
+                        isBlocking: !!batchNotice?.backToLibrary,
+                        styles: { main: { maxWidth: 600, minWidth: 'min(600px, 92vw)' } }
                     }}
                 >
+                    {batchNotice && <BatchNoticeBody notice={batchNotice.notice} />}
                     <DialogFooter>
-                        <PrimaryButton onClick={() => setBatchValidationMessage(null)} text="OK" />
+                        {batchNotice?.removeRefs && batchNotice.removeRefs.length > 0 && (
+                            <DefaultButton
+                                onClick={() => setRemoveConfirmRefs(batchNotice.removeRefs as string[])}
+                                text={batchNotice.removeRefs.length === 1 ? 'Remove from batch...' : `Remove ${batchNotice.removeRefs.length} from batch...`}
+                            />
+                        )}
+                        {batchNotice?.backToLibrary
+                            ? <PrimaryButton onClick={() => { window.location.href = libraryUrl(); }} text="Back to library" />
+                            : <PrimaryButton onClick={() => setBatchNotice(null)} text="OK" />}
                     </DialogFooter>
                 </Dialog>
+
+                {/* Remove from batch: explain what removing does before anything changes */}
+                {(() => {
+                    const refs = removeConfirmRefs || [];
+                    const names = batchDocs.filter(d => refs.indexOf(d.fileRef) !== -1).map(d => d.fileName);
+                    const left = batchDocs.length - names.length;
+                    return (
+                        <ConfirmDialog
+                            hidden={!removeConfirmRefs}
+                            title={names.length === 1 ? 'Remove this document from the batch?' : `Remove ${names.length} documents from the batch?`}
+                            message={`${names.length === 1 ? 'This document is' : 'These documents are'} taken out of the batch on this page only:`}
+                            consequences={[
+                                'The files stay in the library, unchanged. Nothing is sent for them, and no approver is notified.',
+                                left > 0
+                                    ? `The other ${left} document(s) stay in the batch with their approvers, boxes and settings. Click Process Workflow to send them.`
+                                    : 'No document would be left in the batch, so you go back to the library.',
+                                'To get the removed documents signed later, select them in the library and send a new request.',
+                                'Removing cannot be undone on this page: to add a document back, start the batch again from the library.'
+                            ]}
+                            confirmText={names.length === 1 ? 'Yes, remove it' : `Yes, remove ${names.length}`}
+                            cancelText="Back"
+                            onConfirm={() => { setRemoveConfirmRefs(null); removeBatchDocs(refs); }}
+                            onCancel={() => setRemoveConfirmRefs(null)}
+                        >
+                            <ul style={{ margin: 0, paddingLeft: 20, wordBreak: 'break-all' }}>
+                                {names.map(n => <li key={n}>{n}</li>)}
+                            </ul>
+                        </ConfirmDialog>
+                    );
+                })()}
             </div>
         </TouchDragProvider>
     );

@@ -1,8 +1,8 @@
 import * as React from "react";
 import { Log } from "@microsoft/sp-core-library";
-import { Stack, Spinner, SpinnerSize, MessageBar, MessageBarType, Dialog, DialogType, DialogFooter, TextField, PrimaryButton, DefaultButton, Pivot, PivotItem, Checkbox, Text } from "@fluentui/react";
+import { Stack, Spinner, SpinnerSize, MessageBar, MessageBarType, Dialog, DialogType, DialogFooter, PrimaryButton, DefaultButton, Pivot, PivotItem, Checkbox, Text } from "@fluentui/react";
 import { Document, Page, pdfjs } from 'react-pdf';
-// import { PDFDocument, rgb } from 'pdf-lib'; // Moved to PdfUtils
+import type { PDFDocument } from 'pdf-lib'; // Drawing lives in PdfUtils; the type is used for the remark callback
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
 import { getSP, getGraph } from "../../../common/pnpjsConfig";
@@ -13,7 +13,7 @@ import "@pnp/sp/lists";
 import "@pnp/sp/items";
 import "@pnp/sp/files";
 import SignaturePad from "signature_pad";
-import { TENANT_DOMAIN, LIST_ACTIVITY_LOG, LIST_PROCESS, LIST_TASKS, SITE_REDIRECT, DATABASE_SPECIMEN } from "../../../common/constants";
+import { TENANT_DOMAIN, LIST_ACTIVITY_LOG, LIST_PROCESS, SITE_REDIRECT, DATABASE_SPECIMEN } from "../../../common/constants";
 
 // Centralized Models
 import {
@@ -22,17 +22,26 @@ import {
     IDrawingHelper,
     ITextAnnotation
 } from "../../../common/models/IEsignState";
+import { IBatchTabView, ITabRuntime } from "../../../common/models/IBatchTabs";
 
 // Services
-import { UserService, EsignDataService } from "../../../common/services";
+import { UserService, EsignDataService, IEsignDataResult } from "../../../common/services";
 
 // Utilities
-import { CanvasUtils, PdfUtils, getSiteUrlFromPath, formatBadgeNumber } from "../../../common/utils";
+import { CanvasUtils, PdfUtils, getSiteUrlFromPath, formatBadgeNumber, isTabReadOnly } from "../../../common/utils";
 
 import styles from "./InitiateEsignForm.module.scss";
 
 // Components
 import { AnnotationToolbar, AnnotationMode } from "./AnnotationToolbar";
+import { BatchTabStrip, BatchSavingOverlay, BatchStepDialog } from "./BatchTabStrip";
+import { ITabDocState, NEW_TAB_RUNTIME, registerEntryTab, isDocumentHashMismatch, prepareTabSwitch, applyTabDocState, loadAndResolveTab, redrawPageOverlay, discoverBatchTabs, buildTabStripViews, hasUnsavedBatchWork,
+    ITabOutcome, recheckTabStatus, recheckBeforeDecision, applyOutcomeToState, needsStatusRecheck, recordInitialRotation,
+    completeBatchDecision, nextActionableTabId, decisionFailedPatch, toTabDocState, seedCompletedTabs } from "./BatchTabController";
+import { BatchTabNotice } from "./BatchTabNotice";
+import { ApproveDialog } from "./ApproveDialog";
+import { RejectDialog } from "./RejectDialog";
+import { IRemarkWriter, prepareRemarkWriter, saveRemarkState, REMARKS_UNAVAILABLE_MESSAGE } from "./ApprovalRemarks";
 import SignatureLogDialog from "../../initiateEsign/components/SignatureLogDialog";
 import { generatePDFHash } from "../../../common/utils/HashHelper";
 
@@ -54,6 +63,16 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
     private _signaturePad: SignaturePad | undefined = undefined;
     // private _signaturePadCanvasRef = React.createRef<HTMLCanvasElement>(); // Removed in favor of callback
     // private _signaturePadHelper: IDrawingHelper = { isDrawing: false, currentPath: [], x: 0, y: 0 }; // Removed
+
+    // Batch tabs (instance fields, not React state, so they do not trigger renders)
+    private _snapshots = new Map<number, ITabDocState>();  // taskId → saved document state
+    private _tabMeta = new Map<number, ITabRuntime>();     // taskId → loaded flag, initialRotation, rotationKnown, result flags
+    private _isUnmounted = false;                          // guards async work that finishes after unmount
+    private _entryLoadSeq = 0;                             // incremented per entry load; stale discoveries are dropped
+    private _tabLoadSeq = new Map<number, number>();       // taskId → sequence of its latest tab load; older results are dropped
+    private _statusSeq = 0;                                // incremented per status re-read; older results are dropped
+    private _entryInitialRotation: number | undefined = undefined; // page-1 rotation of the entry document, once read
+    private _allowUnload = false;                          // set before the batch success-dialog redirect
 
     constructor(props: IInitiateEsignFormProps) {
         super(props);
@@ -98,6 +117,7 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
             successMessage: '',
             isApproveDialogOpen: false,
             approveComment: '',
+            approveRemarks: '',
             isLogDialogOpen: false,
 
             isFileNotFoundDialogOpen: false,
@@ -123,11 +143,22 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
 
     public componentWillUnmount(): void {
         Log.info(LOG_SOURCE, "React Element: InitiateEsignForm unmounted");
+        this._isUnmounted = true;
         window.removeEventListener("resize", this._updateWidth);
-        if (this.state.fileUrl) {
-            URL.revokeObjectURL(this.state.fileUrl);
-        }
+        window.removeEventListener("beforeunload", this._onBeforeUnload);
+        // Active document plus every batch snapshot; a URL shared by state and a snapshot is revoked once
+        const urls = new Set<string>();
+        if (this.state.fileUrl) urls.add(this.state.fileUrl);
+        this._snapshots.forEach(s => { if (s.fileUrl) urls.add(s.fileUrl); });
+        urls.forEach(url => URL.revokeObjectURL(url));
     }
+
+    /** Batch mode only: leave-page prompt while a tab that is not Approved, Rejected, or Canceled has unsaved work (Req 9.4, 9.7, 9.8). */
+    private _onBeforeUnload = (e: BeforeUnloadEvent): void => {
+        if (this._allowUnload || !hasUnsavedBatchWork(this.state, this._tabMeta, this._snapshots)) return;
+        e.preventDefault();
+        e.returnValue = '';
+    };
 
     public componentDidUpdate(prevProps: IInitiateEsignFormProps, prevState: IInitiateEsignFormState): void {
         if (prevState.paths !== this.state.paths || prevState.currentWidth !== this.state.currentWidth || prevState.rotation !== this.state.rotation) {
@@ -148,6 +179,12 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
         // }
     }
 
+    /** Task being acted on: the active tab in batch mode, otherwise the form's own item. */
+    private _activeTaskId = (): number | undefined => this.state.activeTaskId ?? this.props.context.itemId;
+
+    /** True only when batch discovery found more than one tab. */
+    private _isBatch = (): boolean => !!this.state.batchTabs && this.state.batchTabs.length > 1;
+
     private _updateWidth = (): void => {
         if (typeof window === 'undefined') return;
         if (this._containerRef.current) {
@@ -161,9 +198,22 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
     };
 
     private _fetchFile = async (): Promise<void> => {
+        const loadSeq = ++this._entryLoadSeq;
         try {
-            const result = await EsignDataService.getFileAndMetadata(this.props.context);
-            
+            const result = await EsignDataService.getFileAndMetadata(this.props.context, { allowCompleted: true });
+
+            // FIN_CC viewer (not on the task): view-only, whatever the task status
+            if (result.isCcViewer) {
+                await this._openCcEntry(loadSeq, result);
+                return;
+            }
+
+            // Already Approved or Rejected: view-only inside its batch, otherwise the "Action Already Taken" dialog
+            if (EsignDataService.isCompletedTaskStatus(result.taskStatus)) {
+                await this._openCompletedEntry(loadSeq, result);
+                return;
+            }
+
             this.setState({
                 fileUrl: result.fileUrl,
                 loading: false,
@@ -174,30 +224,27 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                 signingUserId: result.firstAssignedUserId,
                 signingUserDisplayName: result.signerName,
                 isDownloadable: result.isDownloadable,
-                isSecretaryOnly: result.isSecretaryOnly
+                isSecretaryOnly: result.isSecretaryOnly,
+                remarksArea: result.remarksArea,
+                remarksLabel: result.remarksLabel
             });
 
-            // NEW: Hash Verification
-            if (result.hashHex) {
-                try {
-                    // Generate hash from fetched blob (we need to fetch blob again or get it from service)
-                    // We used URL.createObjectURL in service. We can fetch it back from Blob URL or modify service to return blob.
-                    // Simpler: fetch from localhost/blob url
-                    const blob = await fetch(result.fileUrl).then(r => r.blob());
-                    const currentHash = await generatePDFHash(blob);
+            // Hash Verification (shared with batch tab loads)
+            if (await isDocumentHashMismatch(result.fileUrl, result.hashHex)) {
+                await this._cancelProcess(result.processId, "Document Hash Mismatch");
+                this.setState({
+                    isBlockingDialogOpen: true,
+                    blockingDialogTitle: "Document Integrity Error",
+                    blockingDialogMessage: "The document source has been modified externally. The process has been automatically canceled."
+                });
+                return; // Entry document is not usable: no batch discovery (D10)
+            }
 
-                    if (currentHash !== result.hashHex) {
-                        console.warn("Hash Mismatch!", { expected: result.hashHex, actual: currentHash });
-                        await this._cancelProcess(result.processId, "Document Hash Mismatch");
-                        this.setState({
-                            isBlockingDialogOpen: true,
-                            blockingDialogTitle: "Document Integrity Error",
-                            blockingDialogMessage: "The document source has been modified externally. The process has been automatically canceled."
-                        });
-                    }
-                } catch (hashErr) {
-                    console.error("Hash verification failed", hashErr);
-                }
+            // Entry document is usable: discover batch siblings in the background.
+            if (!this.state.isBlockingDialogOpen && !this.state.isFileNotFoundDialogOpen) {
+                this._discoverBatch(loadSeq, result.processId).catch((discErr) => {
+                    console.error("Batch discovery failed", discErr);
+                });
             }
 
         } catch (err) {
@@ -215,41 +262,169 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                     blockingDialogDetails: error.details
                 });
             } else {
-                let errorMessage = error.message || "Failed to load document.";
-                
-                // Check if file does not exist (SharePoint error usually contains "does not exist")
-                if (errorMessage && errorMessage.indexOf("does not exist") !== -1) {
-                    errorMessage = `Document path has changed or file not found in the expected location.`;
+                const errorMessage = error.message || "Failed to load document.";
 
-                    // Attempt to fetch ProcessID to allow cancellation
+                // "does not exist" is what SharePoint answers both for a missing file and for a file or
+                // list the approver has no access to. The approver cannot tell which, so the request is
+                // never canceled from here: explain and let the requestor or an admin check it.
+                if (errorMessage.indexOf("does not exist") !== -1) {
+                    const details: { label: string; value: string }[] = [];
                     if (this.props.context.itemId) {
                         try {
                             const sp = getSP(this.props.context);
                             // eslint-disable-next-line @typescript-eslint/no-explicit-any
                             const item: any = await sp.web.lists.getById(this.props.context.list.guid.toString())
                                 .items.getById(this.props.context.itemId)
-                                .select("ProcessID/Id")
+                                .select("ProcessID/Title")
                                 .expand("ProcessID")();
-                            
-                            if (item && item.ProcessID) {
-                                 this.setState({ 
-                                     isFileNotFoundDialogOpen: true,
-                                     fileNotFoundProcessId: item.ProcessID.Id,
-                                     loading: false, 
-                                     error: errorMessage 
-                                 });
-                                 return; 
-                            }
+                            if (item && item.ProcessID && item.ProcessID.Title) details.push({ label: "Request", value: item.ProcessID.Title });
                         } catch (pidErr) {
-                            console.warn("Failed to fetch process ID for cancellation", pidErr);
+                            console.warn("Could not read the request code", pidErr);
                         }
                     }
+                    details.push(
+                        { label: "Likely cause", value: "You do not have access to the file (or to the eSign lists), or the file was moved, renamed or deleted." },
+                        { label: "What to do", value: "Ask the requestor (or an eSign admin) to check that the file is still in its place and that you have access to it, then open this task again." }
+                    );
+                    this.setState({
+                        loading: false,
+                        isBlockingDialogOpen: true,
+                        blockingDialogTitle: "Document Cannot Be Opened",
+                        blockingDialogMessage: "This document could not be opened for you. The request was not canceled and is still waiting for your decision.",
+                        blockingDialogDetails: details
+                    });
+                    return;
                 }
 
                 this.setState({ loading: false, error: errorMessage });
             }
         }
     };
+
+    /** Background batch discovery after a usable entry load (Req 1.1-1.10, D9, D10). Errors keep single-document mode. */
+    private _discoverBatch = async (loadSeq: number, entryProcessId: number): Promise<void> => {
+        const entryTaskId = this.props.context.itemId;
+        const isStale = (): boolean => this._isUnmounted || loadSeq !== this._entryLoadSeq ||
+            !!this.state.isBlockingDialogOpen || !!this.state.isFileNotFoundDialogOpen || this.state.processId !== entryProcessId;
+        if (!entryTaskId || !entryProcessId) return;
+        // 15 s limit and logging in discoverBatchTabs; undefined (error, timeout, one tab: D9) keeps single-document mode.
+        const found = await discoverBatchTabs(this.props.context, entryProcessId, entryTaskId, isStale);
+        if (!found || isStale()) return;
+        registerEntryTab(this.state, this._tabMeta, this._snapshots, entryTaskId, this._entryInitialRotation);
+        seedCompletedTabs(this._tabMeta, found.tabs, entryTaskId);
+        this.setState({ batchTabs: found.tabs, activeTaskId: entryTaskId, batchMode: found.batchMode });
+        window.addEventListener("beforeunload", this._onBeforeUnload); // batch mode only (Req 9.4)
+    };
+
+    /**
+     * Entry task already Approved or Rejected. In a batch, the batch opens on this tab view-only (no placeholders,
+     * "Already ..." notice, decisions blocked) so the other documents stay reachable. A single document, or a failed
+     * discovery, shows today's "Action Already Taken" dialog. The document is not shown before that is decided.
+     */
+    private _openCompletedEntry = async (loadSeq: number, result: IEsignDataResult): Promise<void> => {
+        const entryTaskId = this.props.context.itemId;
+        const isStale = (): boolean => this._isUnmounted || loadSeq !== this._entryLoadSeq;
+        const found = entryTaskId ? await discoverBatchTabs(this.props.context, result.processId, entryTaskId, isStale) : undefined;
+        if (isStale()) { URL.revokeObjectURL(result.fileUrl); return; }
+
+        if (!found || !entryTaskId) {
+            URL.revokeObjectURL(result.fileUrl);
+            const dialog = EsignDataService.getCompletedTaskError(result.taskStatus as string);
+            this.setState({ loading: false, isBlockingDialogOpen: true, blockingDialogTitle: dialog.title, blockingDialogMessage: dialog.message });
+            return;
+        }
+
+        // A mismatch only shows the integrity notice: a completed task never cancels the process
+        const hashMismatch = await isDocumentHashMismatch(result.fileUrl, result.hashHex);
+        if (isStale()) { URL.revokeObjectURL(result.fileUrl); return; }
+
+        // Meta and snapshot first, then one state update, so the tab is never shown editable outside batch mode
+        const docState = toTabDocState(result, hashMismatch);
+        const next = applyTabDocState(this.state, docState, entryTaskId);
+        registerEntryTab(next, this._tabMeta, this._snapshots, entryTaskId, undefined, result.taskStatus);
+        seedCompletedTabs(this._tabMeta, found.tabs, entryTaskId);
+        this.setState(prev => ({ ...applyTabDocState(prev, docState, entryTaskId), batchTabs: found.tabs, batchMode: found.batchMode }));
+        window.addEventListener("beforeunload", this._onBeforeUnload); // batch mode only (Req 9.4)
+    };
+
+    /** FIN_CC entry: shown view-only at once (no placeholders, "View Only" notice, no hash-mismatch cancel), then every batch document becomes a tab. */
+    private _openCcEntry = async (loadSeq: number, result: IEsignDataResult): Promise<void> => {
+        const entryTaskId = this.props.context.itemId;
+        const isStale = (): boolean => this._isUnmounted || loadSeq !== this._entryLoadSeq || this.state.processId !== result.processId;
+        const hashMismatch = await isDocumentHashMismatch(result.fileUrl, result.hashHex);
+        if (this._isUnmounted || loadSeq !== this._entryLoadSeq) { URL.revokeObjectURL(result.fileUrl); return; }
+        const docState = toTabDocState(result, hashMismatch);
+        this.setState({ ...docState });
+        if (!entryTaskId) return;
+        const found = await discoverBatchTabs(this.props.context, result.processId, entryTaskId, isStale, true);
+        if (!found || isStale()) return;
+        const completedStatus = result.taskStatus && result.taskStatus !== 'Pending' ? result.taskStatus : undefined;
+        registerEntryTab(this.state, this._tabMeta, this._snapshots, entryTaskId, this._entryInitialRotation, completedStatus, true);
+        seedCompletedTabs(this._tabMeta, found.tabs, entryTaskId);
+        this.setState({ batchTabs: found.tabs, activeTaskId: entryTaskId, batchMode: found.batchMode });
+        window.addEventListener("beforeunload", this._onBeforeUnload); // a tab where the viewer is also an approver can hold unsaved work (Req 9.4)
+    };
+
+    /** Tab switching is blocked while saving or while any dialog is open. */
+    private _isTabSwitchDisabled = (): boolean => !!(this.state.isSaving || this.state.isSignatureDialogOpen || this.state.isSignatureLoading ||
+        this.state.isApproveDialogOpen || this.state.isRejectDialogOpen || this.state.isBatchStepDialogOpen || this.state.isBatchDecisionError);
+
+    /**
+     * Close button (D12, Req 5.9, 5.10): leaves the batch for the Redirect_Page without writing
+     * to SharePoint. Ignored while a save is running. Does not call props.onClose().
+     */
+    private _closeBatch = (): void => { if (!this.state.isSaving) window.location.href = `${TENANT_DOMAIN}/${SITE_REDIRECT}`; };
+
+    /** Saves the active tab's snapshot, then restores the target snapshot or starts its first load (Req 3.1-3.5, 8.1-8.5, 9.1-9.3). */
+    private _selectTab = (taskId: number): void => {
+        if (!this._isBatch() || this._isTabSwitchDisabled() || taskId === this.state.activeTaskId) return;
+        const { docState, needsLoad } = prepareTabSwitch(this.state, this._snapshots, taskId);
+        if (!this._tabMeta.has(taskId)) this._tabMeta.set(taskId, { ...NEW_TAB_RUNTIME });
+        this._drawingHelper = { isDrawing: false, currentPath: [], x: 0, y: 0 };
+        this.setState(prev => applyTabDocState(prev, docState, taskId));
+        if (needsLoad) this._loadTab(taskId).catch(err => console.error("Batch tab load failed", err)); // first-visit load counts as the re-read
+        else if (!docState.loading && needsStatusRecheck(this._tabMeta.get(taskId))) this._recheckTabStatus(taskId).catch(err => console.error("Status re-read failed", err));
+    };
+
+    /** Re-reads a restored tab's task and process status, controls disabled meanwhile (Req 7.2-7.7). Stale results are dropped. */
+    private _recheckTabStatus = async (taskId: number | undefined = this.state.activeTaskId): Promise<void> => {
+        if (taskId === undefined) return;
+        const seq = ++this._statusSeq;
+        this.setState({ isTabStatusChecking: true });
+        const outcome = await recheckTabStatus(getSP(this.props.context), this.props.context.list.guid.toString(), taskId);
+        if (!this._isUnmounted && seq === this._statusSeq && this.state.activeTaskId === taskId) this._applyTabOutcome(taskId, outcome);
+    };
+
+    /** Applies a status/load/cancel outcome to the active tab: `_tabMeta`, notice, discarded Tab_Work; ends the re-read. */
+    private _applyTabOutcome = (taskId: number, outcome: ITabOutcome): void => {
+        const meta = this._tabMeta.get(taskId) || { ...NEW_TAB_RUNTIME };
+        this._tabMeta.set(taskId, { ...meta, ...outcome.meta });
+        this.setState(prev => applyOutcomeToState(prev, outcome, meta.initialRotation));
+    };
+
+    /** First load of a batch tab, limited to 60 s (Req 10.1, 10.9-10.11). Stored as the tab snapshot, applied only if still active,
+     *  never opens blocking dialogs. A result after a newer load of the tab, an entry reload, or unmount is dropped. */
+    private _loadTab = async (taskId: number): Promise<void> => {
+        const seq = (this._tabLoadSeq.get(taskId) ?? 0) + 1;
+        this._tabLoadSeq.set(taskId, seq);
+        const entrySeq = this._entryLoadSeq;
+        const isStale = (): boolean => this._isUnmounted || this._tabLoadSeq.get(taskId) !== seq || entrySeq !== this._entryLoadSeq || !this._isBatch();
+        // Errors become a notice and Error / Canceled / mapped status; a hash mismatch cancels only this tab's process (Req 10.2, 10.3).
+        const resolved = await loadAndResolveTab(this.props.context, taskId, 60_000, isStale, (processId, details, title) => this._cancelProcess(processId, details, taskId, title));
+        if (!resolved) return;
+        const { docState, meta: changes } = resolved;
+        this._tabMeta.set(taskId, { ...(this._tabMeta.get(taskId) || NEW_TAB_RUNTIME), ...changes });
+        this._snapshots.set(taskId, docState);
+        if (this.state.activeTaskId === taskId) this.setState(prev => applyTabDocState(prev, docState, taskId));
+        else this.forceUpdate(); // refresh the tab strip status
+    };
+
+    /** Active batch tab is done, in Error, or shows a notice: annotation, signing and decisions are blocked. */
+    private _isActiveReadOnly = (): boolean => this._isBatch() && this.state.activeTaskId !== undefined &&
+        isTabReadOnly(this._tabMeta.get(this.state.activeTaskId), this.state.placeholders, !!this.state.tabNotice);
+
+    /** Tab strip views with derived statuses; a tab whose document is loading shows a spinner (Req 10.10). */
+    private _tabViews = (): IBatchTabView[] => buildTabStripViews(this.state, this._tabMeta, this._snapshots);
 
     private _scrollToFirstUnsignedPlaceholder = (): void => {
         const { placeholders, loading, error } = this.state;
@@ -273,15 +448,34 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
         const numPages = pdf.numPages;
         this.setState({ numPages });
 
-        // Get rotation of the first page to set initial view correctly
+        // Get rotation of the first page to set initial view correctly.
+        // A batch tab whose initial rotation is already known keeps its restored rotation.
+        const tabId = this.state.activeTaskId;
+        if (tabId !== undefined && this._tabMeta.get(tabId)?.rotationKnown) return;
         try {
             const page = await pdf.getPage(1);
+            if (tabId !== undefined && this.state.activeTaskId !== tabId) return; // tab switched while reading
             const rotation = page.rotate || 0;
             this.setState({ rotation: rotation });
+            // Initial rotation of the entry document or active tab, the first time it is read
+            this._entryInitialRotation = recordInitialRotation(this._tabMeta, this.state.activeTaskId, this._entryInitialRotation, rotation);
         } catch (e) {
             console.warn("Failed to get page rotation", e);
         }
     };
+
+    /** Batch decision saved: recorded on the active tab only, then the step dialog or the batch summary (Req 5.1-5.3, 6.4, 11.6). */
+    private _completeBatchDecision = (decision: 'Approved' | 'Rejected'): void => {
+        const { meta, statePatch } = completeBatchDecision(this.state, this._tabMeta, this._snapshots, decision);
+        this._tabMeta = meta;
+        this.setState(prev => ({ ...prev, ...statePatch }));
+    };
+
+    /** OK on the step dialog: closes it first (tab switching is blocked while open), then shows the next Pending/Signed tab (Req 5.2). */
+    private _closeBatchStepDialog = (): void => this.setState({ isBatchStepDialogOpen: false }, () => {
+        const next = nextActionableTabId(this.state, this._tabMeta, this._snapshots);
+        if (next !== undefined) this._selectTab(next);
+    });
 
     private _handleModeChange = (mode: AnnotationMode): void => {
         this.setState({ annotationMode: mode });
@@ -290,8 +484,6 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
     private _handleRotate = (): void => {
         this.setState((prev) => ({ rotation: (prev.rotation + 90) % 360 }));
     };
-
-
 
     private _handleClear = (): void => {
         if (confirm("Are you sure you want to clear all annotations?")) {
@@ -336,29 +528,49 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
     };
 
     private _closeRejectDialog = (): void => {
-        this.setState({ isRejectDialogOpen: false, rejectComment: '', rejectCommentError: '' });
+        this.setState({ isRejectDialogOpen: false, isRejectConfirmOpen: false, rejectComment: '', rejectCommentError: '' });
+    };
+
+    /** Reject step 1 -> 2: with a reason entered, ask "Reject this document?" before writing anything. */
+    private _requestRejectConfirm = (): void => {
+        if (!this.state.rejectComment || this.state.rejectComment.trim().length === 0) {
+            this.setState({ rejectCommentError: "Reason for rejection is required." });
+            return;
+        }
+        this.setState({ isRejectConfirmOpen: true });
+    };
+
+    /** Reject step 2 confirmed: run the reject (progress shows in the reason dialog). */
+    private _confirmReject = (): void => {
+        this.setState({ isRejectConfirmOpen: false });
+        this._submitReject().catch(console.error);
     };
 
     private _closeSuccessDialog = (): void => {
+        if (this._isBatch()) this._allowUnload = true; // batch summary OK: leave without the prompt (Req 5.4, 9.8)
         this.setState({ isSuccessDialogOpen: false });
         this.props.onClose();
     };
 
+    /** Client info saved with the decision; decidedOn is the decision time shown in the logs (Modified can change later). */
     private _getClientInfo = async (): Promise<string> => {
+        const decidedOn = new Date().toISOString();
         try {
             const response = await fetch('https://ipapi.co/json/');
             const data = await response.json();
             return JSON.stringify({
                 ip: data.ip,
                 country: data.country_name,
-                agent: navigator.userAgent
+                agent: navigator.userAgent,
+                decidedOn
             });
         } catch (e) {
             console.warn("Failed to fetch client info", e);
             return JSON.stringify({
                 ip: "Unknown",
                 country: "Unknown",
-                agent: navigator.userAgent
+                agent: navigator.userAgent,
+                decidedOn
             });
         }
     };
@@ -379,7 +591,7 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
 
     private _handlePlaceholderClick = async (index: number): Promise<void> => {
 
-        if (this.state.isSecretaryOnly) {
+        if (this.state.isSecretaryOnly || this.state.isCcViewer || this._isActiveReadOnly() || this.state.isTabStatusChecking) {
             return;
         }
 
@@ -454,7 +666,6 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
 
             let errorMessage = `Signature Specimen not found. Please ensure "${isInitial ? 'Initial' : 'Signature'}" is uploaded to Specimen library (PNG/JPG).`;
 
-
             const { signingUserId, signingUserDisplayName } = this.state;
 
             if (signingUserId) {
@@ -485,9 +696,6 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
             console.error("Failed to save specimen:", err);
         }
     };
-
-
-
 
     private _confirmSignature = async (): Promise<void> => {
         let dataToApply = this.state.userSignatureData;
@@ -575,7 +783,7 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
     };
 
     private _closeApproveDialog = (): void => {
-        this.setState({ isApproveDialogOpen: false, approveComment: '' });
+        this.setState({ isApproveDialogOpen: false, approveComment: '', approveRemarks: '', approveRemarksError: undefined });
     };
 
     /**
@@ -584,6 +792,14 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
      */
     private _blockIfProcessCanceled = async (sp: SPFI, interruptedAction: 'approval' | 'rejection'): Promise<boolean> => {
         if (!this.state.processId) return false;
+        const taskId = this.state.activeTaskId;
+        if (this._isBatch() && taskId !== undefined) { // Batch: inline notice on the active tab only, no redirect (Req 7.8, 7.9)
+            const outcome = await recheckBeforeDecision(sp, this.state.processId, interruptedAction);
+            if (!outcome) return false;
+            this._applyTabOutcome(taskId, outcome);
+            this.setState({ isSaving: false, isApproveDialogOpen: false, isRejectDialogOpen: false });
+            return true;
+        }
 
         const cancelInfo = await EsignDataService.getProcessCancelInfo(sp, this.state.processId);
         if (!cancelInfo) return false;
@@ -603,7 +819,7 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
 
     private _confirmApprove = async (): Promise<void> => {
 
-        if (this.state.isSecretaryOnly) {
+        if (this.state.isSecretaryOnly || this.state.isCcViewer) {
             return;
         }
 
@@ -611,15 +827,29 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
         try {
             const sp: SPFI = getSP(this.props.context);
             const listId = this.props.context.list.guid.toString();
-            const itemId = this.props.context.itemId;
+            const itemId = this._activeTaskId();
 
             if (!itemId) throw new Error("Item ID invalid");
 
             // 0. Stop if the request was canceled while the form was open
             if (await this._blockIfProcessCanceled(sp, 'approval')) return;
 
-            // 1. Burn Annotations (including signatures and initials for approval)
-            const hash = await this._burnAnnotations(true);
+            // 0b. Optional remark: read where the next line goes; without that, nothing is written
+            const remarkText = (this.state.approveRemarks || '').trim();
+            const { processId, remarksArea } = this.state;
+            let remark: IRemarkWriter | undefined;
+            if (remarkText && remarksArea && processId) {
+                try {
+                    remark = await prepareRemarkWriter(sp, { processId, area: remarksArea, label: this.state.remarksLabel || '', name: this.props.context.pageContext.user.displayName, text: remarkText, processTitle: this.state.processTitle || '' });
+                } catch (remarksErr) {
+                    console.error("Could not read RemarksData", remarksErr);
+                    this.setState({ isSaving: false, approveRemarksError: REMARKS_UNAVAILABLE_MESSAGE });
+                    return;
+                }
+            }
+
+            // 1. Burn Annotations (including signatures and initials for approval), and the remark in the same save
+            const hash = await this._burnAnnotations(true, remark && remark.beforeSave);
 
             // 2. Fetch current user
             const currentUser = await sp.web.currentUser();
@@ -644,6 +874,9 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                 }
             }
 
+            // Remember where the next remark goes
+            if (processId) await saveRemarkState(sp, processId, remark);
+
             // 4. Log Activity
             try {
                 const fileName = this.state.serverRelativeUrl ? this.state.serverRelativeUrl.split('/').pop() : 'Document';
@@ -658,18 +891,19 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                 console.warn("Failed to log activity:", logErr);
             }
 
-            // Close dialog and show success
-            this.setState({ isSaving: false, isApproveDialogOpen: false, isSuccessDialogOpen: true, successMessage: "Document has been approved successfully." });
+            // Close dialog and show success (batch mode: step dialog or batch summary)
+            if (this._isBatch()) this._completeBatchDecision('Approved');
+            else this.setState({ isSaving: false, isApproveDialogOpen: false, isSuccessDialogOpen: true, successMessage: "Document has been approved successfully." });
 
         } catch (err) {
             console.error(err);
-            this.setState({ isSaving: false, error: "Failed to approve document." });
+            this.setState(prev => ({ ...prev, ...decisionFailedPatch(prev, this._isBatch(), "Failed to approve document.") }));
         }
     };
 
     private _submitReject = async (): Promise<void> => {
 
-        if (this.state.isSecretaryOnly) {
+        if (this.state.isSecretaryOnly || this.state.isCcViewer) {
             return;
         }
         // Validation: Comment is mandatory
@@ -682,7 +916,7 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
         try {
             const sp: SPFI = getSP(this.props.context);
             const listId = this.props.context.list.guid.toString();
-            const itemId = this.props.context.itemId;
+            const itemId = this._activeTaskId();
 
             if (!itemId) throw new Error("Item ID invalid");
 
@@ -729,96 +963,20 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                 console.warn("Failed to log activity:", logErr);
             }
 
-            // ALL-OR-NOTHING BATCH: if this process belongs to an AllOrNothing batch,
-            // cancel its still-Processing siblings. Fully defensive so it never blocks
-            // the reject or the reject-success dialog, and tolerant of missing columns.
-            if (this.state.processId) {
-                await this._cancelBatchSiblings(
-                    sp,
-                    this.state.processId,
-                    this.state.processTitle || "Unknown Process"
-                );
-            }
-
-            this.setState({ isSaving: false, isRejectDialogOpen: false, isSuccessDialogOpen: true, successMessage: "Document has been rejected successfully." });
+            if (this._isBatch()) this._completeBatchDecision('Rejected');
+            else this.setState({ isSaving: false, isRejectDialogOpen: false, isSuccessDialogOpen: true, successMessage: "Document has been rejected successfully." });
 
         } catch (err) {
             console.error(err);
-            this.setState({ isSaving: false, error: "Failed to reject document." });
+            this.setState(prev => ({ ...prev, ...decisionFailedPatch(prev, this._isBatch(), "Failed to reject document.") }));
         }
     };
 
-    /**
-     * All-or-nothing enforcement for batch rejects. When the just-rejected process is a
-     * member of an AllOrNothing batch, set every still-Processing sibling to Canceled
-     * (with a 'System Canceled:' note so the canceled-dialog detection keeps working) and
-     * cancel their pending Tasks. Siblings already Approved/Rejected/Canceled are left
-     * untouched, and the rejected process itself is excluded. The whole routine is wrapped
-     * in try/catch and tolerant of missing BatchId/BatchMode columns: any failure is logged
-     * and never prevents the reject from completing.
-     */
-    private _cancelBatchSiblings = async (sp: SPFI, rejectedProcessId: number, rejectedProcessTitle: string): Promise<void> => {
-        try {
-            // Read batch metadata defensively. Missing columns return undefined, never throw.
-            let proc: { BatchId?: string; BatchMode?: string } | undefined;
-            try {
-                proc = await sp.web.lists.getByTitle(LIST_PROCESS).items
-                    .getById(rejectedProcessId)
-                    .select("BatchId", "BatchMode")<{ BatchId?: string; BatchMode?: string }>();
-            } catch (metaErr) {
-                console.warn("Batch cancel: unable to read BatchId/BatchMode (columns may not exist); skipping.", metaErr);
-                return;
-            }
 
-            const batchMode = proc && proc.BatchMode ? proc.BatchMode : "";
-            const batchId = proc && proc.BatchId ? String(proc.BatchId) : "";
-
-            // Only enforce for AllOrNothing batches with a real BatchId. Otherwise behave
-            // exactly like a single-document reject (no sibling lookups).
-            if (batchMode !== "AllOrNothing" || batchId.length === 0) {
-                return;
-            }
-
-            // Find siblings still in Processing within the same batch.
-            const siblings = await sp.web.lists.getByTitle(LIST_PROCESS).items
-                .select("Id", "Title")
-                .filter(`BatchId eq '${batchId.replace(/'/g, "''")}' and Status eq 'Processing'`)<{ Id: number; Title: string }[]>();
-
-            const targets = siblings.filter((s) => s.Id !== rejectedProcessId);
-
-            for (const sibling of targets) {
-                try {
-                    await sp.web.lists.getByTitle(LIST_PROCESS).items.getById(sibling.Id).update({
-                        Status: "Canceled",
-                        Notes: `System Canceled: Batch rejected (sibling document ${rejectedProcessTitle} was rejected)`
-                    });
-
-                    // Cancel the sibling's pending Tasks (mirror _cancelPendingTasks).
-                    try {
-                        const tasks = await sp.web.lists.getByTitle(LIST_TASKS).items
-                            .select("Id", "ProcessID/Id")
-                            .expand("ProcessID")
-                            .filter(`ProcessID/Id eq ${sibling.Id} and Status eq 'Pending'`)<{ Id: number }[]>();
-
-                        await Promise.all(tasks.map((task) =>
-                            sp.web.lists.getByTitle(LIST_TASKS).items.getById(task.Id).update({
-                                Status: "Canceled",
-                                Comments: "Canceled: batch rejected"
-                            })
-                        ));
-                    } catch (taskErr) {
-                        console.warn(`Batch cancel: failed to cancel pending tasks for sibling ${sibling.Id}`, taskErr);
-                    }
-                } catch (siblingErr) {
-                    console.warn(`Batch cancel: failed to cancel sibling process ${sibling.Id}`, siblingErr);
-                }
-            }
-        } catch (err) {
-            console.warn("Batch cancel: all-or-nothing sibling cancellation failed; reject already completed.", err);
-        }
-    };
-
-    private _cancelProcess = async (processId: number, details: string = "Document Hash Mismatch"): Promise<void> => {
+    /** Resolves true once the process and task cancel writes succeeded (the Activity Log entry is best effort for this result). */
+    private _cancelProcess = async (processId: number, details: string = "Document Hash Mismatch", taskId: number | undefined = this._activeTaskId(),
+        processTitle: string | undefined = this.state.processTitle): Promise<boolean> => {
+        let canceled = false;
         try {
             const sp: SPFI = getSP(this.props.context);
             const currentUser = await sp.web.currentUser();
@@ -834,44 +992,32 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
 
             // Update Status in Current List (Task List)
             const listId = this.props.context.list.guid.toString();
-            const itemId = this.props.context.itemId;
+            const itemId = taskId;
             if (itemId) {
                 await sp.web.lists.getById(listId).items.getById(itemId).update({
                     Status: "Canceled",
                     Comments: `System Canceled: ${details}`
                 });
             }
+            canceled = true;
 
             // Log Activity
             const fileName = result.FileRef ? result.FileRef.split('/').pop() : (this.state.serverRelativeUrl ? this.state.serverRelativeUrl.split('/').pop() : 'Document');
             await sp.web.lists.getByTitle(LIST_ACTIVITY_LOG).items.add({
                 Activity: `System Canceled ${details} : ${fileName}`,
                 UserIdId: currentUser.Id,
-                ProcessTitle: this.state.processTitle || "Unknown Process"
+                ProcessTitle: processTitle || "Unknown Process"
             });
 
         } catch (err) {
             console.error("Failed to cancel process:", err);
         }
-    };
-
-
-
-
-
-    private _handleFileNotFoundCancel = async (): Promise<void> => {
-        if (this.state.fileNotFoundProcessId) {
-             await this._cancelProcess(this.state.fileNotFoundProcessId!, "Document Not Found (Moved/Deleted/Renamed)");
-        }
-        window.location.href = `${TENANT_DOMAIN}/${SITE_REDIRECT}`;
+        return canceled;
     };
 
     // --- Drawing Handlers ---
 
-
-
-
-    private _burnAnnotations = async (burnSignatures: boolean = true): Promise<string | undefined> => {
+    private _burnAnnotations = async (burnSignatures: boolean = true, beforeSave?: (pdfDoc: PDFDocument) => Promise<void>): Promise<string | undefined> => {
         try {
             if (!this.state.fileUrl) return;
 
@@ -881,7 +1027,8 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                 this.state.paths,
                 this.state.texts,
                 this.state.placeholders,
-                burnSignatures
+                burnSignatures,
+                beforeSave
             );
 
             // 2. Overwrite File in SharePoint (Cross-Site Compatible)
@@ -1027,10 +1174,6 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
         }
     };
 
-
-
-
-
     // eslint-disable-next-line @rushstack/no-new-null
     private _onCanvasRef = (elem: HTMLCanvasElement | null, pageNum: number): void => {
         if (elem) {
@@ -1042,8 +1185,6 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
             }
         }
     };
-
-
 
     private _handleCanvasClick = (pageNum: number, e: React.MouseEvent<HTMLCanvasElement>): void => {
         if (this.state.annotationMode === 'text') {
@@ -1071,18 +1212,10 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
         }
     };
 
-
-
-
     // Revised Delete using object removal
     private _deleteText = (t: ITextAnnotation): void => {
         this.setState(prev => ({ texts: prev.texts.filter(item => item !== t) }));
     };
-
-
-
-
-
 
     public render(): React.ReactElement<IInitiateEsignFormProps> {
         const { fileUrl, numPages, loading, error, currentWidth, placeholders, annotationMode, rotation } = this.state;
@@ -1140,7 +1273,9 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                         display: 'flex',
                         flexDirection: 'column',
                         height: 'calc(100vh - 40px)', // Full height minus outer padding
-                        overflow: 'hidden'
+                        overflow: 'hidden',
+                        // Batch mode: anchor for the saving overlay
+                        position: this._isBatch() ? 'relative' : undefined
                     }}
                 >
                     {/* Fixed Header Section */}
@@ -1159,6 +1294,16 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                                 </Text>
                             )}
                         </Stack>
+
+                        {this._isBatch() && (
+                            <BatchTabStrip
+                                tabs={this._tabViews()}
+                                disabled={this._isTabSwitchDisabled()}
+                                onSelect={this._selectTab}
+                                closeDisabled={!!this.state.isSaving}
+                                onClose={this._closeBatch}
+                            />
+                        )}
 
                         <AnnotationToolbar
                             currentMode={annotationMode}
@@ -1182,15 +1327,23 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                             onTextSizeChange={(size) => this.setState({ textSize: size })}
                             isDownloadable={this.state.isDownloadable}
                             onDownload={this._handleDownloadPdf}
-                            isSecretaryOnly={this.state.isSecretaryOnly}
+                            isSecretaryOnly={this.state.isSecretaryOnly || this.state.isCcViewer}
+                            readOnly={this._isActiveReadOnly() || !!this.state.isCcViewer || !!this.state.isTabStatusChecking}
                         />
                     </div>
 
                     {loading && <div style={{ padding: 20 }}><Spinner size={SpinnerSize.large} label="Loading Document..." /></div>}
 
-                    {error && (
+                    {/* Batch mode: progress overlay while an approve or reject sequence runs (Req 5.6) */}
+                    {this._isBatch() && this.state.isSaving && <BatchSavingOverlay />}
+
+                    {/* Batch mode: inline message of the active tab, replacing its error bar (Req 4.7, 7.4-7.9, 10.2-10.6) */}
+                    {this.state.tabNotice && <BatchTabNotice notice={this.state.tabNotice} padding={containerPadding}
+                        onRetry={this._recheckTabStatus} disabled={!!this.state.isSaving || !!this.state.isTabStatusChecking} />}
+
+                    {error && !this.state.tabNotice && (
                         <div style={{ padding: containerPadding }}>
-                            <MessageBar messageBarType={MessageBarType.error}>
+                            <MessageBar messageBarType={MessageBarType.error} onDismiss={this.state.isBatchDecisionError ? () => this.setState({ error: undefined, isBatchDecisionError: false }) : undefined}>
                                 {error}
                             </MessageBar>
                         </div>
@@ -1209,6 +1362,9 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                             }}
                         >
                             <Document
+                                // Batch mode: one Document per tab, so pages and canvases remount on a switch.
+                                // In single mode (and for the entry tab when batch mode turns on) the key stays the same.
+                                key={`tab_${this._activeTaskId()}`}
                                 file={fileUrl}
                                 onLoadSuccess={this._onDocumentLoadSuccess}
                                 loading={<Spinner label="Rendering PDF..." />}
@@ -1316,6 +1472,8 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                                                     // When page loads, we can access its dimensions if needed
                                                     // But we rely on overlay canvas.
                                                 }}
+                                                // Batch mode: redraw restored pen paths once the remounted page has rendered
+                                                onRenderSuccess={this._isBatch() ? () => redrawPageOverlay(this._containerRef.current || undefined, pageNum, this.state.paths) : undefined}
                                             />
                                             {/* CANVAS OVERLAY FOR DRAWING */}
                                             <canvas
@@ -1443,9 +1601,6 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                                                     </div>
                                                 );
                                             })}
-
-
-
 
                                             {/* RENDER PLACEHOLDERS OVERLAY */}
                                             {pagePlaceholders.map((p, idx) => {
@@ -1674,76 +1829,38 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                     })()}
 
                     {/* Approve Dialog */}
-                    <Dialog
+                    <ApproveDialog
                         hidden={!this.state.isApproveDialogOpen}
+                        isSaving={!!this.state.isSaving}
+                        comment={this.state.approveComment || ''}
+                        onCommentChange={(approveComment) => this.setState({ approveComment })}
+                        showRemarks={!!this.state.remarksArea}
+                        remarksLabel={this.state.remarksLabel}
+                        remarks={this.state.approveRemarks || ''}
+                        remarksError={this.state.approveRemarksError}
+                        onRemarksChange={(approveRemarks) => this.setState({ approveRemarks, approveRemarksError: undefined })}
+                        onConfirm={this._confirmApprove}
                         onDismiss={this._closeApproveDialog}
-                        dialogContentProps={{
-                            type: DialogType.normal,
-                            title: 'Approve Document',
-                            subText: 'Are you sure you want to APPROVE this document? This action cannot be undone.'
-                        }}
-                        modalProps={{
-                            isBlocking: true,
-                            styles: { main: { maxWidth: 500 } }
-                        }}
-                    >
-                        <TextField
-                            label="Comments (Optional)"
-                            multiline
-                            rows={3}
-                            value={this.state.approveComment}
-                            onChange={(e, val) => this.setState({ approveComment: val || '' })}
-                            placeholder="Add optional comments..."
-                        />
-                        <DialogFooter>
-                            <PrimaryButton
-                                onClick={this._confirmApprove}
-                                disabled={this.state.isSaving}
-                            >
-                                {this.state.isSaving ? <Spinner size={SpinnerSize.xSmall} styles={{ root: { marginRight: 8 } }} /> : null}
-                                {this.state.isSaving ? "Approving..." : "Approve"}
-                            </PrimaryButton>
-                            <DefaultButton onClick={this._closeApproveDialog} text="Cancel" />
-                        </DialogFooter>
-                    </Dialog>
+                    />
 
-                    {/* Reject Dialog */}
-                    <Dialog
-                        hidden={!this.state.isRejectDialogOpen}
+                    {/* Reject: reason, then "Reject this document?" confirmation */}
+                    <RejectDialog
+                        open={!!this.state.isRejectDialogOpen}
+                        confirmOpen={!!this.state.isRejectConfirmOpen}
+                        isSaving={!!this.state.isSaving}
+                        fileName={(this.state.serverRelativeUrl || '').split('/').pop() || 'this document'}
+                        isBatch={this._isBatch()}
+                        reason={this.state.rejectComment || ''}
+                        reasonError={this.state.rejectCommentError}
+                        onReasonChange={value => this.setState({ rejectComment: value, rejectCommentError: '' })}
+                        onRequestConfirm={this._requestRejectConfirm}
+                        onConfirm={this._confirmReject}
+                        onBack={() => this.setState({ isRejectConfirmOpen: false })}
                         onDismiss={this._closeRejectDialog}
-                        dialogContentProps={{
-                            type: DialogType.normal,
-                            title: 'Reject Document',
-                            subText: 'Are you sure you want to REJECT this document? This action cannot be undone.'
-                        }}
-                        modalProps={{
-                            isBlocking: true,
-                            styles: { main: { maxWidth: 500 } }
-                        }}
-                    >
-                        <TextField
-                            label="Reason for Rejection"
-                            multiline
-                            rows={3}
-                            value={this.state.rejectComment}
-                            onChange={(e, val) => this.setState({ rejectComment: val || '', rejectCommentError: '' })}
-                            placeholder="Please add comments..."
-                            errorMessage={this.state.rejectCommentError}
-                        />
-                        <DialogFooter>
-                            <PrimaryButton
-                                onClick={this._submitReject}
-                                disabled={(!this.state.rejectComment || this.state.rejectComment.trim().length === 0) || this.state.isSaving}
-                                styles={{ root: { backgroundColor: '#d13438', borderColor: '#d13438' }, rootHovered: { backgroundColor: '#a4262c', borderColor: '#a4262c' } }}
-                            >
-                                {this.state.isSaving ? <Spinner size={SpinnerSize.xSmall} styles={{ root: { marginRight: 8 } }} /> : null}
-                                {this.state.isSaving ? "Rejecting..." : "Reject"}
-                            </PrimaryButton>
-                            <DefaultButton onClick={this._closeRejectDialog} text="Cancel" disabled={this.state.isSaving} />
-                        </DialogFooter>
-                    </Dialog>
+                    />
 
-                    {/* Success Dialog */}
+                    {/* Batch step dialog (Req 5.1) and Success Dialog (batch mode: summary text, Req 5.3) */}
+                    <BatchStepDialog hidden={!this.state.isBatchStepDialogOpen} message={this.state.batchStepMessage} onOk={this._closeBatchStepDialog} />
                     <Dialog
                         hidden={!this.state.isSuccessDialogOpen}
                         onDismiss={() => { /* Do nothing, must click Redirect */ }}
@@ -1796,23 +1913,6 @@ export default class InitiateEsignForm extends React.Component<IInitiateEsignFor
                                     window.location.href = `${TENANT_DOMAIN}/${SITE_REDIRECT}`;
                                 }}
                             />
-                        </DialogFooter>
-                    </Dialog>
-
-                    {/* File Not Found Dialog */}
-                    <Dialog
-                        hidden={!this.state.isFileNotFoundDialogOpen}
-                        onDismiss={() => { /* Blocking */ }}
-                        dialogContentProps={{
-                            type: DialogType.normal,
-                            title: 'Document Not Found',
-                            subText: 'The document file could not be found. It may have been renamed, moved or deleted. The process will be canceled.',
-                            styles: { title: { color: '#a4262c' } }
-                        }}
-                        modalProps={{ isBlocking: true }}
-                    >
-                        <DialogFooter>
-                            <PrimaryButton onClick={this._handleFileNotFoundCancel} text="OK" />
                         </DialogFooter>
                     </Dialog>
 
