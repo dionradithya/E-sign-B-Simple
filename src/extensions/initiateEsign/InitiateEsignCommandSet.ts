@@ -13,7 +13,15 @@ import "@pnp/sp/lists";
 import "@pnp/sp/items";
 import ConfirmationDialog from "./components/ConfirmationDialog";
 import SignatureLogDialog from "./components/SignatureLogDialog";
-import { TENANT_DOMAIN, SITES_ESIGN, LIST_PROCESS, LIST_TASKS, LIST_ACTIVE_SITES, PAGE_INITIATE_ESIGN, LIST_FINANCE_PATH, SITE_REDIRECT } from "../../common/constants";
+import BatchNoticeDialog from "./components/BatchNoticeDialog";
+import { TENANT_DOMAIN, SITES_ESIGN, LIST_PROCESS, LIST_TASKS, LIST_ACTIVE_SITES, PAGE_INITIATE_ESIGN, SITE_REDIRECT } from "../../common/constants";
+import { isFinancePath } from "../../common/utils/helper";
+import { isSamePerson } from "../../common/utils/PersonMatch";
+import { IBatchIssue, explainSpError, storeBatchFileRefs } from "../../common/utils/BatchErrors";
+import { RestoreService } from "../../common/services/RestoreService";
+import { ResyncService } from "../../common/services/ResyncService";
+import { ApproverChangeService } from "../../common/services/ApproverChangeService";
+import ManageApproversDialog from "./components/ManageApproversDialog";
 import "@pnp/sp/folders";
 import "@pnp/sp/files";
 
@@ -39,6 +47,25 @@ const LOG_SOURCE: string = "InitiateEsignCommandSet";
 
 export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IInitiateEsignCommandSetProperties> {
   private _activeSites: IActiveSiteConfig[] = [];
+  /** eSign admin check, done once per page (site owners and site collection admins of the eSign site). */
+  private _isEsignAdmin: Promise<boolean> | undefined;
+
+  private _checkEsignAdmin(): Promise<boolean> {
+    if (!this._isEsignAdmin) {
+      this._isEsignAdmin = RestoreService.isEsignAdmin(getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`));
+    }
+    return this._isEsignAdmin;
+  }
+
+  /** Records a cancel done by an eSign admin (not the requestor) in the Activity Log; never fails the cancel. */
+  private async _logAdminCancel(sp: SPFI, activity: string, processTitle?: string): Promise<void> {
+    try {
+      const me = await sp.web.currentUser();
+      await RestoreService.logActivity(sp, me.Id, activity, processTitle);
+    } catch (err) {
+      console.warn(LOG_SOURCE, "Could not log the admin cancel", err);
+    }
+  }
 
   public onInit(): Promise<void> {
     Log.info(LOG_SOURCE, "Initialized InitiateEsignCommandSet");
@@ -81,7 +108,7 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
 
         const selectedItem = event.selectedRows[0];
         if (!selectedItem) {
-          console.log("Error: Tidak ada file yang dipilih.");
+          console.log("Error: No file selected.");
           return;
         }
         const fileRef = selectedItem.getValueByName("FileRef");
@@ -116,24 +143,45 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
 
         const sp = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
 
-        sp.web.lists.getByTitle(LIST_PROCESS).items
-          .select("Id", "Requestor/EMail", "Requestor/Title", "Status")
-          .expand("Requestor")
-          .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}' and Status eq 'Processing'`)()
+        Promise.all([
+          sp.web.lists.getByTitle(LIST_PROCESS).items
+            .select("Id", "Title", "Requestor/EMail", "Requestor/Title", "Requestor/Name", "Status", "BatchId")
+            .expand("Requestor")
+            .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}' and Status eq 'Processing'`)(),
+          this._checkEsignAdmin().catch(() => false)
+        ])
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          .then((items: any[]) => {
+          .then(([items, isAdmin]: [any[], boolean]) => {
             if (items.length > 0) {
               const item = items[0];
-              const requestorEmail = item.Requestor ? item.Requestor.EMail : "";
               const requestorName = item.Requestor ? item.Requestor.Title : "Unknown";
+              const isRequestor = isSamePerson(item.Requestor, currentUserEmail, this.context.pageContext.user.loginName);
 
-              if (requestorEmail.toLowerCase() === currentUserEmail.toLowerCase()) {
+              if (isRequestor || isAdmin) {
 
                 const fileName = selectedItem.getValueByName("FileLeafRef");
+                const inBatch = !!(item.BatchId || "").trim();
+                const asAdmin = !isRequestor;
 
                 const confirmDialog = new ConfirmationDialog(
-                  `Are you sure you want to cancel the request for "${fileName}"? This action cannot be undone.`,
-                  "Cancel Request Confirmation"
+                  inBatch
+                    ? `Are you sure you want to cancel the signature request for "${fileName}"${item.Title ? ` (${item.Title})` : ""}? Only this document is canceled, not the rest of its batch.`
+                    : `Are you sure you want to cancel the signature request for "${fileName}"${item.Title ? ` (${item.Title})` : ""}?`,
+                  inBatch ? "Cancel this document only?" : "Cancel signature request?",
+                  {
+                    consequences: [
+                      ...(asAdmin ? [`You are canceling as eSign admin. The requestor is ${requestorName}.`] : []),
+                      "The request stops for all approvers, and their pending tasks are canceled.",
+                      ...(inBatch
+                        ? ["This document is part of a batch. Only this document is canceled; the other documents of the batch continue to the next approver. To stop the whole batch, use Cancel Batch."]
+                        : []),
+                      "Signatures already added stay on the document.",
+                      "To get this document signed again, you must send a new request.",
+                      "This cannot be undone."
+                    ],
+                    confirmText: inBatch ? "Yes, cancel this document" : "Yes, cancel request",
+                    cancelText: "No, keep it"
+                  }
                 );
 
                 confirmDialog.show().then(() => {
@@ -141,7 +189,9 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
                     // Update to Canceled
                     sp.web.lists.getByTitle(LIST_PROCESS).items.getById(item.Id).update({
                       Status: "Canceled"
-                    }).then(() => this._cancelPendingTasks(sp, item.Id)).then(() => {
+                    }).then(() => this._cancelPendingTasks(sp, item.Id))
+                      .then(() => (asAdmin ? this._logAdminCancel(sp, "Request Canceled by Admin", item.Title) : undefined))
+                      .then(() => {
                       Dialog.alert("Requests successfully canceled.").then(() => {
                         window.location.reload();
                       }).catch(console.error);
@@ -166,7 +216,7 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
       case "COMMAND_BATCH": {
         const selectedRows = event.selectedRows ?? [];
         if (selectedRows.length === 0) {
-          console.log("Error: Tidak ada file yang dipilih.");
+          console.log("Error: No file selected.");
           return;
         }
 
@@ -186,8 +236,12 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
         };
 
         // Collect FileRefs from directly selected PDF files, and expand selected folders into their PDFs.
-        const collectFileRefs = async (): Promise<string[]> => {
+        // Folders that cannot be read are reported (never skipped silently), each with its cause and fix.
+        const collectFileRefs = async (): Promise<{ refs: string[]; folderIssues: IBatchIssue[]; skippedFiles: number; foldersRead: number }> => {
           const refs: string[] = [];
+          const folderIssues: IBatchIssue[] = [];
+          let skippedFiles = 0;
+          let foldersRead = 0;
 
           for (const row of selectedRows) {
             const leafRef: string = row.getValueByName("FileLeafRef") || "";
@@ -197,37 +251,225 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
               if (!fileRef) continue;
               try {
                 const files = await sp.web.getFolderByServerRelativePath(fileRef).files();
+                foldersRead++;
                 for (const f of files as { Name: string; ServerRelativeUrl: string }[]) {
                   if (isPdfLeaf(f.Name) && f.ServerRelativeUrl) {
                     refs.push(f.ServerRelativeUrl);
+                  } else {
+                    skippedFiles++;
                   }
                 }
               } catch (e) {
                 console.error(LOG_SOURCE, "Failed to enumerate folder PDFs", fileRef, e);
+                const why = explainSpError(e, "folder");
+                folderIssues.push({ name: leafRef || fileRef, cause: why.cause, solution: why.solution });
               }
             } else if (isPdfLeaf(leafRef) && fileRef) {
               refs.push(fileRef);
+            } else {
+              skippedFiles++;
             }
           }
 
           // Deduplicate.
-          return Array.from(new Set(refs));
+          return { refs: Array.from(new Set(refs)), folderIssues, skippedFiles, foldersRead };
         };
 
-        collectFileRefs().then((fileRefs) => {
+        collectFileRefs().then(({ refs: fileRefs, folderIssues, skippedFiles, foldersRead }) => {
+          if (folderIssues.length > 0) {
+            new BatchNoticeDialog({
+              title: "Some folders could not be read",
+              summary: `${folderIssues.length} of the selected folders could not be opened, so their PDFs cannot be added to the batch. No request has been created.`,
+              issues: folderIssues,
+              steps: [
+                "Fix the cause shown for each folder.",
+                "Select the files or folders again and click Request Signature (Batch).",
+                "Or leave those folders out of the selection to continue with the others."
+              ]
+            }).show().catch(console.error);
+            return;
+          }
+
           if (fileRefs.length === 0) {
-            Dialog.alert("No PDF files found in the selection.").catch(console.error);
+            new BatchNoticeDialog({
+              title: "No PDF files to send",
+              summary: skippedFiles > 0
+                ? `The selection has ${skippedFiles} file(s), but none of them is a PDF. Only PDF files can be signed.`
+                : foldersRead > 0
+                  ? "The selected folder has no PDF files directly inside it."
+                  : "The selection has no PDF files.",
+              steps: [
+                "Only PDF files placed directly in the selected folder are added. Files in sub-folders are not included: open the sub-folder and select it, or select its PDFs.",
+                "Convert Word, Excel or image files to PDF first, then upload the PDF to the library.",
+                "Select the PDFs again and click Request Signature (Batch)."
+              ]
+            }).show().catch(console.error);
             return;
           }
 
           // Note: even exactly 1 PDF proceeds here as a 1-document batch; COMMAND_1
           // only triggers for a single directly-selected PDF, not for folder expansion.
+          // The file list goes through sessionStorage (no size limit); the URL only carries its key.
+          // Without sessionStorage (blocked by browser settings) it falls back to the URL list.
           const webUrlInitiateEsign = `${TENANT_DOMAIN}/${SITES_ESIGN}`;
           const webUrlNow = this.context.pageContext.web.absoluteUrl;
-          window.location.href = `${webUrlInitiateEsign}/SitePages/${PAGE_INITIATE_ESIGN}?fileRefs=${encodeURIComponent(JSON.stringify(fileRefs))}&source=${encodeURIComponent(webUrlNow)}`;
+          const batchKey = storeBatchFileRefs(fileRefs);
+          const listParam = batchKey
+            ? `batchKey=${encodeURIComponent(batchKey)}`
+            : `fileRefs=${encodeURIComponent(JSON.stringify(fileRefs))}`;
+          window.location.href = `${webUrlInitiateEsign}/SitePages/${PAGE_INITIATE_ESIGN}?${listParam}&source=${encodeURIComponent(webUrlNow)}`;
         }).catch((err) => {
           console.error(LOG_SOURCE, "Failed to build batch file list", err);
-          Dialog.alert("Failed to prepare batch request.").catch(console.error);
+          const why = explainSpError(err, "selection");
+          new BatchNoticeDialog({
+            title: "Batch request could not be prepared",
+            summary: `The selected files could not be collected. ${why.cause} No request has been created.`,
+            steps: [why.solution, "Select the files again and click Request Signature (Batch)."],
+            detail: why.detail
+          }).show().catch(console.error);
+        });
+        break;
+      }
+      case "COMMAND_RESYNC": {
+        const selectedItem = event.selectedRows[0];
+        if (!selectedItem) return;
+        const fileRef: string = selectedItem.getValueByName("FileRef");
+        const fileName: string = selectedItem.getValueByName("FileLeafRef");
+        const user = this.context.pageContext.user;
+        const spEsign = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+
+        this._checkEsignAdmin()
+          .then((isAdmin) => ResyncService.checkResync(spEsign, fileRef, user.email || "", isAdmin))
+          .then(async (check) => {
+            if (!check.ok) {
+              await new BatchNoticeDialog({
+                title: check.waitingFor ? "No resync needed" : "Request cannot be resynced",
+                summary: check.waitingFor ? "This request is moving normally." : "The request cannot be pushed again right now.",
+                issues: check.issue ? [check.issue] : undefined
+              }).show();
+              return;
+            }
+            const confirm = new ConfirmationDialog(
+              `Are you sure you want to push the request for "${fileName}"${check.processTitle ? ` (${check.processTitle})` : ""} again?`,
+              "Resync this request?",
+              {
+                consequences: [
+                  `The request is active but nobody has a task: step ${check.step} of ${check.totalSteps} was approved by ${check.approverName}, and the next task was not created.`,
+                  check.step === check.totalSteps
+                    ? "The approval flow re-checks the last step and completes the request."
+                    : `The approval flow re-checks step ${check.step} and creates the task for the next approver${check.inBatch ? " (the document catches up with its batch)" : ""}, with the usual email.`,
+                  "Nothing is signed or approved again. If the next task already exists, nothing changes.",
+                  "The next task normally appears within a few minutes. This is recorded in the Activity Log."
+                ],
+                confirmText: "Yes, resync",
+                cancelText: "No",
+                danger: false
+              }
+            );
+            await confirm.show();
+            if (!confirm.isConfirmed) return;
+            const currentUser = await spEsign.web.currentUser();
+            await ResyncService.resync(spEsign, check, currentUser.Id);
+            await Dialog.alert("Resync started. Refresh the library in a few minutes: the next approver's task should be there.");
+          })
+          .catch(async (err) => {
+            console.error(LOG_SOURCE, "Resync failed", err);
+            const why = explainSpError(err, "request");
+            await new BatchNoticeDialog({
+              title: "Request could not be resynced",
+              summary: `Nothing was changed. ${why.cause}`,
+              steps: [why.solution, "If you are not allowed to edit the Tasks list, ask an eSign admin to resync it."],
+              detail: why.detail
+            }).show();
+          });
+        break;
+      }
+      case "COMMAND_APPROVERS": {
+        const selectedItem = event.selectedRows[0];
+        if (!selectedItem) return;
+        const fileRef: string = selectedItem.getValueByName("FileRef");
+        const fileName: string = selectedItem.getValueByName("FileLeafRef");
+        const user = this.context.pageContext.user;
+        const spEsign = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+        this._checkEsignAdmin()
+          .then(async (isAdmin) => {
+            const dialog = new ManageApproversDialog({ sp: spEsign, fileRef, fileName, userEmail: user.email || "", userName: user.displayName, isAdmin });
+            await dialog.show();
+            if (dialog.changed) window.location.reload();
+          })
+          .catch((err) => console.error(LOG_SOURCE, "Manage Approvers failed", err));
+        break;
+      }
+      case "COMMAND_RESTORE": {
+        const selectedItem = event.selectedRows[0];
+        if (!selectedItem) return;
+        const fileRef: string = selectedItem.getValueByName("FileRef");
+        const fileName: string = selectedItem.getValueByName("FileLeafRef");
+        const user = this.context.pageContext.user;
+        const spEsign = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+
+        this._checkEsignAdmin()
+          .then((isAdmin) => RestoreService.checkRestoreRequest(spEsign, fileRef, user.email || "", this.context, isAdmin))
+          .then(async (check) => {
+          if (!check.ok) {
+            await new BatchNoticeDialog({
+              title: "Request cannot be restored",
+              summary: "The request cannot be brought back right now.",
+              issues: check.issue ? [check.issue] : undefined
+            }).show();
+            return;
+          }
+          const code = check.processTitle ? ` (${check.processTitle})` : "";
+          const reopen = check.kind === "reopen";
+          const confirm = new ConfirmationDialog(
+            reopen
+              ? `Are you sure you want to reopen the rejected request for "${fileName}"${code} and send it back to ${check.approverName} to decide again?`
+              : `Are you sure you want to restore the canceled request for "${fileName}"${code}?`,
+            reopen ? "Reopen this rejected request?" : "Restore this request?",
+            {
+              consequences: [
+                reopen
+                  ? `The request becomes active again at step ${check.step}. ${check.approverName} gets a new task and an email, and decides again.`
+                  : `The request becomes active again at step ${check.step}, and the approver's task is back in their Pending Tasks.`,
+                ...(check.systemReason
+                  ? [`This request was stopped by the system (${check.systemReason}). The file is now back in place and unchanged, so it continues where it stopped; earlier approvals are kept.`]
+                  : []),
+                ...(check.inBatch
+                  ? [check.catchUp
+                    ? `The rest of the batch has already moved past step ${check.step}. This document stays in the same batch and catches up: once step ${check.step} is decided, it moves on by itself and rejoins the batch at the next step that is still open (or finishes on its own if the batch is done).`
+                    : "The document rejoins its batch; the batch waits for this decision before moving on."]
+                  : []),
+                ...(reopen ? ["The rejection and its reason stay in the history. Consider telling the approver what changed."] : []),
+                "Signatures already added stay as they are; nothing is signed again.",
+                check.actor === "admin"
+                  ? "You are doing this as eSign admin, not as the requestor. It is recorded in the Activity Log under your name."
+                  : "This is recorded in the Activity Log."
+              ],
+              confirmText: reopen ? "Yes, reopen" : "Yes, restore",
+              cancelText: "No",
+              danger: false
+            }
+          );
+          await confirm.show();
+          if (!confirm.isConfirmed) return;
+          const currentUser = await spEsign.web.currentUser();
+          if (reopen) {
+            await RestoreService.withdrawRejection(spEsign, check, user.displayName, currentUser.Id);
+            await Dialog.alert(`The request was reopened. ${check.approverName} will see a new task in a moment.`);
+          } else {
+            await RestoreService.restoreRequest(spEsign, check, user.displayName, currentUser.Id);
+            await Dialog.alert("The request was restored. The approver will see the task again in a moment.");
+          }
+          window.location.reload();
+        }).catch(async (err) => {
+          console.error(LOG_SOURCE, "Restore failed", err);
+          const why = explainSpError(err, "request");
+          await new BatchNoticeDialog({
+            title: "Request could not be restored",
+            summary: `Nothing was changed. ${why.cause}`,
+            steps: [why.solution],
+            detail: why.detail
+          }).show();
         });
         break;
       }
@@ -239,22 +481,26 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
 
         const sp = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
 
-        sp.web.lists.getByTitle(LIST_PROCESS).items
-          .select("Id", "Requestor/EMail", "Requestor/Title", "Status", "BatchId")
-          .expand("Requestor")
-          .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}' and Status eq 'Processing'`)()
+        Promise.all([
+          sp.web.lists.getByTitle(LIST_PROCESS).items
+            .select("Id", "Title", "Requestor/EMail", "Requestor/Title", "Requestor/Name", "Status", "BatchId")
+            .expand("Requestor")
+            .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}' and Status eq 'Processing'`)(),
+          this._checkEsignAdmin().catch(() => false)
+        ])
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          .then((items: any[]) => {
+          .then(([items, isAdmin]: [any[], boolean]) => {
             if (items.length === 0) {
               Dialog.alert("No active workflow found to cancel.").catch(console.error);
               return;
             }
 
             const item = items[0];
-            const requestorEmail = item.Requestor ? item.Requestor.EMail : "";
             const requestorName = item.Requestor ? item.Requestor.Title : "Unknown";
+            const isRequestor = isSamePerson(item.Requestor, currentUserEmail, this.context.pageContext.user.loginName);
+            const asAdmin = !isRequestor && isAdmin;
 
-            if (requestorEmail.toLowerCase() !== currentUserEmail.toLowerCase()) {
+            if (!isRequestor && !isAdmin) {
               Dialog.alert(`You are not authorized to cancel this request. Current Requestor is: ${requestorName}`).catch(console.error);
               return;
             }
@@ -274,8 +520,19 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
                 const n = siblings.length;
 
                 const confirmDialog = new ConfirmationDialog(
-                  `This document is part of a batch containing ${n} documents. Cancel ALL documents in this batch? This action cannot be undone.`,
-                  "Cancel Batch Confirmation"
+                  `This document is part of a batch with ${n} active document(s). Are you sure you want to cancel ALL of them, not only this file?`,
+                  "Cancel the whole batch?",
+                  {
+                    consequences: [
+                      ...(asAdmin ? [`You are canceling as eSign admin. The requestor is ${requestorName}.`] : []),
+                      `All ${n} document(s) in the batch stop, and every approver's pending task is canceled.`,
+                      "Signatures already added stay on the documents.",
+                      "To cancel only this document, choose No and use Canceled Request instead.",
+                      "This cannot be undone."
+                    ],
+                    confirmText: `Yes, cancel ${n} document(s)`,
+                    cancelText: "No, keep them"
+                  }
                 );
 
                 confirmDialog.show().then(() => {
@@ -289,7 +546,7 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
                         try {
                           await sp.web.lists.getByTitle(LIST_PROCESS).items.getById(sibling.Id).update({
                             Status: "Canceled",
-                            Notes: "Canceled: batch canceled by requestor"
+                            Notes: asAdmin ? "Canceled: batch canceled by eSign admin" : "Canceled: batch canceled by requestor"
                           });
                         } catch (updateErr) {
                           console.warn(LOG_SOURCE, "Update with Notes failed, retrying without Notes", sibling.Id, updateErr);
@@ -304,7 +561,9 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
                     }
                   };
 
-                  cancelAll().then(() => {
+                  cancelAll()
+                    .then(() => (asAdmin ? this._logAdminCancel(sp, `Batch Canceled by Admin (${n} document(s))`, item.Title) : undefined))
+                    .then(() => {
                     Dialog.alert("Batch successfully canceled.").then(() => {
                       window.location.reload();
                     }).catch(console.error);
@@ -414,11 +673,33 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
 
       // 2. Perform Async Check
       const fileRef = selectedRow.getValueByName("FileRef");
+      const restoreCommand: Command = this.tryGetCommand("COMMAND_RESTORE");
+      if (restoreCommand) restoreCommand.visible = false;
+      const resyncCommand: Command = this.tryGetCommand("COMMAND_RESYNC");
+      if (resyncCommand) resyncCommand.visible = false;
+      const approversCommand: Command = this.tryGetCommand("COMMAND_APPROVERS");
+      if (approversCommand) approversCommand.visible = false;
       this._checkExistingWorkflow(fileRef).then((exists) => {
         if (exists) {
           // Workflow exists: Hide Request (Cmd 1), Show Cancel (Cmd 3)
           if (compareOneCommand) compareOneCommand.visible = false;
           if (compareThreeCommand) compareThreeCommand.visible = true;
+          // Resync Request: active request with no Pending task (stuck), for its requestor or an admin
+          if (resyncCommand) {
+            const spEsign = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+            this._checkEsignAdmin()
+              .then((isAdmin) => ResyncService.canShowResync(spEsign, fileRef, this.context.pageContext.user.email || "", isAdmin))
+              .then((show) => { resyncCommand.visible = show; this.raiseOnChange(); })
+              .catch((err) => console.warn(LOG_SOURCE, "Resync check failed", err));
+          }
+          // Manage Approvers: active request, for its requestor or an admin
+          if (approversCommand) {
+            const spEsign = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+            this._checkEsignAdmin()
+              .then((isAdmin) => ApproverChangeService.canShow(spEsign, fileRef, this.context.pageContext.user.email || "", isAdmin))
+              .then((show) => { approversCommand.visible = show; this.raiseOnChange(); })
+              .catch((err) => console.warn(LOG_SOURCE, "Manage Approvers check failed", err));
+          }
         } else {
           // No workflow: Show Request (Cmd 1), Hide Cancel (Cmd 3)
           if (compareOneCommand) {
@@ -426,6 +707,14 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
             compareOneCommand.title = "Request Signature"; // Restore Title
           }
           if (compareThreeCommand) compareThreeCommand.visible = false;
+          // Restore Request: only when the latest request was canceled by this requestor
+          if (restoreCommand) {
+            const spEsign = getSP(this.context, `${TENANT_DOMAIN}/${SITES_ESIGN}`);
+            this._checkEsignAdmin()
+              .then((isAdmin) => RestoreService.canShowRestore(spEsign, fileRef, this.context.pageContext.user.email || "", isAdmin))
+              .then((show) => { restoreCommand.visible = show; this.raiseOnChange(); })
+              .catch((err) => console.warn(LOG_SOURCE, "Restore check failed", err));
+          }
         }
         this.raiseOnChange();
       }).catch((error) => {
@@ -442,6 +731,12 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
       if (compareOneCommand) compareOneCommand.visible = false;
       if (compareTwoCommand) compareTwoCommand.visible = false;
       if (compareThreeCommand) compareThreeCommand.visible = false;
+      const restoreCommand: Command = this.tryGetCommand("COMMAND_RESTORE");
+      if (restoreCommand) restoreCommand.visible = false;
+      const resyncCommand: Command = this.tryGetCommand("COMMAND_RESYNC");
+      if (resyncCommand) resyncCommand.visible = false;
+      const approversCommand: Command = this.tryGetCommand("COMMAND_APPROVERS");
+      if (approversCommand) approversCommand.visible = false;
       this.raiseOnChange();
     }
 
@@ -452,31 +747,25 @@ export default class InitiateEsignCommandSet extends BaseListViewCommandSet<IIni
       // Finance-library detection.
       // NOTE: "Finance" is a document LIBRARY under the "/sites/DMS" site, NOT a site.
       // So web.serverRelativeUrl is "/sites/DMS" and will NEVER contain "/sites/DMS/Finance".
-      // We must look at the current LIST/FOLDER path instead. We check, case-insensitively,
-      // whether the current list root folder OR the current folder path starts with
-      // LIST_FINANCE_PATH ("/sites/DMS/Finance"). The folder path also covers sub-folders
+      // We must look at the current LIST/FOLDER path instead. We check, via the shared
+      // isFinancePath helper, whether the current list root folder OR the current folder path
+      // starts with any configured Finance library ("/sites/DMS/Finance" or
+      // "/sites/DMS/Corporate Finance"). The folder path also covers sub-folders
       // like "/sites/DMS/Finance/Interdept".
-      const financePath = LIST_FINANCE_PATH.toLowerCase();
 
       // 1) Library root folder path from the list context (most reliable).
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const listCtx: any = this.context.pageContext.list;
       const listRootUrl: string = (
         (listCtx && (listCtx.serverRelativeUrl || (listCtx.rootFolder && listCtx.rootFolder.serverRelativeUrl))) || ""
-      ).toLowerCase();
+      );
 
       // 2) Current folder path (e.g. from the ?id= query param when inside a sub-folder).
-      let currentFolderUrl = "";
-      try {
-        const idParam = new URLSearchParams(window.location.search).get("id") || "";
-        currentFolderUrl = decodeURIComponent(idParam).toLowerCase();
-      } catch (e) {
-        currentFolderUrl = "";
-      }
+      // Passed raw to isFinancePath, which normalizes/decodes defensively.
+      const currentFolderUrl = new URLSearchParams(window.location.search).get("id") || "";
 
       const isFinanceLibrary =
-        listRootUrl.indexOf(financePath) === 0 ||
-        currentFolderUrl.indexOf(financePath) === 0;
+        isFinancePath(listRootUrl) || isFinancePath(currentFolderUrl);
 
       const selectedRows = this.context.listView.selectedRows ?? [];
 

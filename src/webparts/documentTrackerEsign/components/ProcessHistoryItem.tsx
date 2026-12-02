@@ -15,6 +15,7 @@ import {
 import { SPFI } from "@pnp/sp";
 import { EsignDataService } from '../../../common/services/EsignDataService';
 import styles from './DocumentTrackerEsign.module.scss';
+import { decisionTime } from '../../../common/utils/DecisionTime';
 
 export interface IProcessHistoryItemProps {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -78,7 +79,7 @@ export class ProcessHistoryItem extends React.Component<IProcessHistoryItemProps
                     totalSteps: t.TotalApprover,
                     status: t.Status,
                     createdOn: t.Created,
-                    completedOn: (t.Status === 'Approved' || t.Status === 'Rejected') ? t.Modified : null,
+                    completedOn: decisionTime(t) || null,
                     comments: t.Comments
                 };
             });

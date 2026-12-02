@@ -18,6 +18,28 @@ import {
 } from '@fluentui/react';
 import { SPFI } from "@pnp/sp";
 import { EsignDataService } from '../../../common/services/EsignDataService';
+import { explainCancel, ICancelExplanation } from '../../../common/utils/CancelReasons';
+
+const listStyle: React.CSSProperties = { margin: '4px 0 6px', paddingLeft: 20 };
+
+/** Why the system canceled the request, what to check, and what to do (requestor view). */
+const SystemCancelNotice: React.FC<{ explanation: ICancelExplanation }> = ({ explanation }) => (
+    <MessageBar messageBarType={MessageBarType.warning} isMultiline={true} styles={{ root: { marginBottom: 10 } }}>
+        <Text block style={{ fontWeight: 600 }}>Canceled by the system: {explanation.title}</Text>
+        <Text block variant="small" style={{ margin: '4px 0 6px' }}>{explanation.whatHappened}</Text>
+        <Text block variant="small" style={{ fontWeight: 600 }}>What to check</Text>
+        <ul style={listStyle}>
+            {explanation.checks.map((c, i) => <li key={i}><Text variant="small">{c}</Text></li>)}
+        </ul>
+        <Text block variant="small" style={{ fontWeight: 600 }}>What to do next</Text>
+        <ol style={listStyle}>
+            {explanation.nextSteps.map((s, i) => <li key={i}><Text variant="small">{s}</Text></li>)}
+        </ol>
+    </MessageBar>
+);
+
+/** Muted text of an approver whose turn has not come yet. */
+const UPCOMING_TEXT: React.CSSProperties = { color: '#8a8886' };
 
 interface ISignatureLogDialogContentProps {
     fileRef: string;
@@ -104,6 +126,10 @@ export class SignatureLogDialogContent extends React.Component<ISignatureLogDial
                 styles.backgroundColor = 'rgba(0, 120, 212, 0.1)'; // Light Blue
                 styles.color = '#106fb8d5';
                 break;
+            case 'Waiting':
+                styles.backgroundColor = '#f3f2f1'; // Grey: not this approver's turn yet
+                styles.color = '#605e5c';
+                break;
         }
 
         return <span style={styles}>{status}</span>;
@@ -120,6 +146,7 @@ export class SignatureLogDialogContent extends React.Component<ISignatureLogDial
                     if (assignees.length === 0) return <span>Unassigned</span>;
 
                     const firstAssignee = assignees[0].title;
+                    if (item.isUpcoming) return <span style={UPCOMING_TEXT}>{firstAssignee}</span>;
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any
                     const others = `Delegation: ${assignees.slice(1).map((a: any) => a.title).join(', ')}`;
 
@@ -141,7 +168,7 @@ export class SignatureLogDialogContent extends React.Component<ISignatureLogDial
                 key: 'step', name: 'Step', fieldName: 'step', minWidth: 40, maxWidth: 40,
                 onRender: (item) => {
                     if (item.step && item.totalSteps) {
-                        return <span style={{ fontWeight: 600 }}>{item.step} of {item.totalSteps}</span>;
+                        return <span style={{ fontWeight: 600, ...(item.isUpcoming ? UPCOMING_TEXT : {}) }}>{item.step} of {item.totalSteps}</span>;
                     }
                     return <span>-</span>;
                 }
@@ -152,13 +179,18 @@ export class SignatureLogDialogContent extends React.Component<ISignatureLogDial
             },
             {
                 key: 'createdOn', name: 'Created on', fieldName: 'createdOn', minWidth: 130, maxWidth: 130, isMultiline: true,
-                onRender: (item) => <span>{this._formatDate(item.createdOn)}</span>
+                onRender: (item) => item.isUpcoming ? <span style={UPCOMING_TEXT}>-</span> : <span>{this._formatDate(item.createdOn)}</span>
             },
             {
                 key: 'completedOn', name: 'Completed On', fieldName: 'completedOn', minWidth: 130, maxWidth: 130, isMultiline: true,
-                onRender: (item) => <span>{this._formatDate(item.completedOn)}</span>
+                onRender: (item) => item.isUpcoming ? <span style={UPCOMING_TEXT}>-</span> : <span>{this._formatDate(item.completedOn)}</span>
             },
-            { key: 'comments', name: 'Comments', fieldName: 'comments', minWidth: 100, maxWidth: 200, isMultiline: true }
+            {
+                key: 'comments', name: 'Comments', fieldName: 'comments', minWidth: 160, maxWidth: 520, isMultiline: true,
+                onRender: (item) => item.isUpcoming
+                    ? <span style={{ ...UPCOMING_TEXT, fontStyle: 'italic' }}>{item.step > 1 ? `Waiting for step ${item.step - 1} approval` : 'Waiting to start'}</span>
+                    : <span>{item.comments}</span>
+            }
         ];
 
         return (
@@ -167,7 +199,7 @@ export class SignatureLogDialogContent extends React.Component<ISignatureLogDial
                 onDismiss={this.props.close}
                 showCloseButton={true}
                 styles={{
-                    content: { width: '900px', maxWidth: '95vw' },
+                    content: { width: '1200px', maxWidth: '96vw' },
                     title: {
                         fontSize: '18px',
                         overflow: 'hidden',
@@ -186,6 +218,10 @@ export class SignatureLogDialogContent extends React.Component<ISignatureLogDial
                 {!loading && !error && data && (
                     <Stack tokens={{ childrenGap: 0 }}>
                         {/* Header Info */}
+                        {data.process.Status === 'Canceled' && (() => {
+                            const explanation = explainCancel(data.process.Notes);
+                            return explanation ? <SystemCancelNotice explanation={explanation} /> : null;
+                        })()}
                         {data.isHashMatch === false && (
                             <MessageBar messageBarType={MessageBarType.severeWarning} styles={{ root: { marginBottom: 10 } }}>
                                 <strong>File Mismatch:</strong> The file does not match the approval record. The document may have been modified.
@@ -248,7 +284,7 @@ export class SignatureLogDialogContent extends React.Component<ISignatureLogDial
                                 items={data.tasks || []}
                                 columns={columns}
                                 selectionMode={SelectionMode.none}
-                                layoutMode={0} // Fixed columns
+                                layoutMode={1} // Justified: columns stretch to fill the dialog
                                 compact={true}
                             />
                             {(!data.tasks || data.tasks.length === 0) && (

@@ -14,9 +14,7 @@ export class UserService {
      */
     public static async getCurrentUserEmployeeId(graph: GraphFI): Promise<string> {
         try {
-            console.log("Fetching Employee ID via Graph...");
             const user = await graph.me.select("displayName", "employeeId", "onPremisesExtensionAttributes")();
-            console.log("FULL GRAPH USER", user);
 
             return (
                 user.employeeId || 
@@ -44,9 +42,6 @@ export class UserService {
                     "onPremisesExtensionAttributes"
                 )();
 
-                console.log("LOOKUP USER:", email);
-                console.log("GRAPH APPROVER USER:", user);
-
             return (
                 user.employeeId ||
                 user.onPremisesExtensionAttributes?.extensionAttribute1 ||
@@ -55,7 +50,7 @@ export class UserService {
 
         } catch (error) {
             console.error(
-                `Failed to fetch Employee ID for ${email}`,
+                "Failed to fetch Employee ID",
                 error
             );
             return "";

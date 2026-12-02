@@ -4,12 +4,32 @@ import "@pnp/sp/lists";
 import "@pnp/sp/items";
 import "@pnp/sp/files";
 import { FormCustomizerContext } from "@microsoft/sp-listview-extensibility";
-import { ISignaturePlaceholder } from "../models/IEsignState";
-import { LIST_TASKS, LIST_PROCESS } from "../constants";
+import { IRemarksArea, IRemarksState, ISignaturePlaceholder } from "../models/IEsignState";
+import { LIST_TASKS, LIST_PROCESS, LIST_APPROVAL_MAP, FIN_CC_ROLE, SYSTEM_CANCEL_PREFIX, FLOW_NOT_FOUND_NOTE } from "../constants";
 import { getSP } from "../pnpjsConfig";
 import { generatePDFHash } from "../utils/HashHelper";
+import { ICancelExplanation, explainCancel } from "../utils/CancelReasons";
+import { decisionTime } from "../utils/DecisionTime";
 import { uniqBy } from "@microsoft/sp-lodash-subset";
-import { getSiteUrlFromPath } from "../utils";
+import { getSiteUrlFromPath, escapeODataString, chunk, buildBatchTabs, isFinancePath } from "../utils";
+import { IBatchDiscoveryResult, IBatchInfo, IBatchProcess, IBatchTaskRow, ITaskStatusSnapshot } from "../models/IBatchTabs";
+
+/** Number of process IDs per OData "or" filter, to stay under URL length limits. */
+const BATCH_FILTER_CHUNK_SIZE = 20;
+/** Page size for batch queries, so results are not truncated by default paging. */
+const BATCH_QUERY_TOP = 5000;
+/** Most recent decisions loaded for My Approval History. */
+export const APPROVAL_HISTORY_TOP = 1000;
+
+interface IPersonRef { Id: number; }
+
+/** Returns true when the person field value (single or multi) contains the user ID. */
+function personFieldContains(value: IPersonRef | IPersonRef[] | undefined, userId: number): boolean {
+    if (Array.isArray(value)) {
+        return value.some(u => !!u && u.Id === userId);
+    }
+    return !!value && value.Id === userId;
+}
 
 /**
  * Result interface for file and metadata fetching
@@ -25,6 +45,77 @@ export interface IEsignDataResult {
     signerName?: string;
     isDownloadable?: boolean;
     isSecretaryOnly?: boolean;
+    taskStatus?: string;
+    /** The user is not on the task but holds the FIN_CC role: the Finance batch document is loaded view-only. */
+    isCcViewer?: boolean;
+    /** Approval-box remarks area from ProcessData; undefined when the request has none */
+    remarksArea?: IRemarksArea;
+    /** Approval-box cell of the assignee (e.g. "Treasury"), printed in front of their remark */
+    remarksLabel?: string;
+}
+
+/** Approval progress of one process, derived from its tasks (Pending Tasks overview). */
+export interface IProcessProgress {
+    /** StepApprover of the current Pending task (lowest when several are Pending) */
+    step?: number;
+    /** Highest TotalApprover among the process tasks */
+    totalSteps?: number;
+    approvedCount: number;
+    /** First assignee of each Pending task */
+    waitingFor: string[];
+    /** Task to open: the earliest Pending task, else the latest task */
+    openTaskId?: number;
+}
+
+/** One decision of a user as approver (Pending Tasks: My Approval History). */
+export interface IApprovalHistoryItem {
+    taskId: number;
+    processId: number;
+    processTitle: string;
+    fileRef: string;
+    /** Approved or Rejected */
+    decision: string;
+    decidedOn: string;
+    comments: string;
+    step?: number;
+    totalSteps?: number;
+    /** Set when the user decided as a delegate: the approver they decided for */
+    onBehalfOf?: string;
+    /** Set when a delegate decided for the user */
+    decidedBy?: string;
+    /** The user took this decision personally (not a delegate acting for them) */
+    decidedByMe?: boolean;
+    requestorName?: string;
+    /** Current status of the request (Processing, Approved, Rejected, Canceled, ...) */
+    documentStatus?: string;
+    isDownloadable?: boolean;
+}
+
+/** One document (Process item) of a Finance batch in the FIN_CC overview. */
+export interface ICcBatchDocument {
+    Id: number;
+    Title: string;
+    Status: string;
+    Created: string;
+    FileRef0?: string;
+    Requestor?: { Id: number; Title: string };
+}
+
+/** A Finance batch with at least one Processing document, for the FIN_CC overview. */
+export interface ICcBatch {
+    batchId: string;
+    documents: ICcBatchDocument[];
+    requestorName: string;
+    /** Created of the first document */
+    created: string;
+}
+
+/**
+ * Options for loading a task's file and metadata
+ */
+export interface IEsignLoadOptions {
+    /** Loads an Approved or Rejected task assigned to the user for viewing, instead of throwing "Action Already Taken". */
+    allowCompleted?: boolean;
 }
 
 /**
@@ -47,6 +138,8 @@ export interface IProcessCancelInfo {
     canceledOn: string;
     isSystemCancel: boolean;
     reason?: string;
+    /** For a system cancel: what happened and what to do (see explainCancel) */
+    explanation?: ICancelExplanation;
 }
 
 /**
@@ -66,7 +159,6 @@ export interface ICanceledDialogContent {
     details: IDialogDetail[];
 }
 
-const SYSTEM_CANCEL_PREFIX = "System Canceled:";
 
 /**
  * Service for handling eSign document data operations
@@ -77,15 +169,35 @@ export class EsignDataService {
      * Main method to fetch file and metadata for eSign process
      * 
      * @param context - Form Customizer context
+     * @param options - Load options (see IEsignLoadOptions)
      * @returns Promise resolving to file URL, placeholders, and metadata
      * @throws Error if item ID is missing, file not found, or access denied
      */
-    public static async getFileAndMetadata(
-        context: FormCustomizerContext
+    public static getFileAndMetadata(
+        context: FormCustomizerContext,
+        options: IEsignLoadOptions = {}
+    ): Promise<IEsignDataResult> {
+        // context.itemId may be undefined; the missing-ID check below still throws the same error.
+        return this.getFileAndMetadataForTask(context, context.itemId as number, options);
+    }
+
+    /**
+     * Fetches file and metadata for a specific task item in the current list
+     *
+     * @param context - Form Customizer context
+     * @param taskId - ID of the task item in the current list
+     * @param options - Load options (see IEsignLoadOptions)
+     * @returns Promise resolving to file URL, placeholders, and metadata
+     * @throws Error if item ID is missing, file not found, or access denied
+     */
+    public static async getFileAndMetadataForTask(
+        context: FormCustomizerContext,
+        taskId: number,
+        options: IEsignLoadOptions = {}
     ): Promise<IEsignDataResult> {
         const sp: SPFI = getSP(context);
         const listId = context.list.guid.toString();
-        const itemId = context.itemId;
+        const itemId = taskId;
 
         if (!itemId) {
             throw new Error("Item ID is missing.");
@@ -121,9 +233,15 @@ export class EsignDataService {
         const currentUser = await sp.web.currentUser();
         const validationResult = this.validateTaskAccess(item, currentUser);
         const isTaskCanceled = item.Status === 'Canceled';
+        // View-only: an Approved or Rejected task the user is on loads without the status error
+        const isOnTask = personFieldContains(item.AssignedTo, currentUser.Id) || personFieldContains(item.Secretary, currentUser.Id);
+        const isViewOnly = !!options.allowCompleted && this.isCompletedTaskStatus(item.Status) && isOnTask;
+        // FIN_CC: a user who is not on the task may still view a Finance batch document, whatever the task status
+        const isCcViewer = !isOnTask && !!item.ProcessID && !!item.ProcessID.Id &&
+            await this.isFinCcViewer(sp, currentUser.Id, item.ProcessID.Id);
 
         // Assignment errors (and non-cancel status errors) take precedence
-        if (!validationResult.isValid && validationResult.error && !isTaskCanceled) {
+        if (!validationResult.isValid && validationResult.error && !isTaskCanceled && !isViewOnly && !isCcViewer) {
             throw this.createDialogError(validationResult.error.title, validationResult.error.message);
         }
 
@@ -159,7 +277,7 @@ export class EsignDataService {
 
         const isSecretaryOnly = isSecretary && !isAssigned;
 
-        if (!validationResult.isValid && validationResult.error) {
+        if (!validationResult.isValid && validationResult.error && !isViewOnly && !isCcViewer) {
             throw this.createDialogError(validationResult.error.title, validationResult.error.message);
         }
 
@@ -190,6 +308,8 @@ export class EsignDataService {
             sourceItem.ProcessData,
             assigneeName
         );
+        const firstAssignee = Array.isArray(item.AssignedTo) ? item.AssignedTo[0] : item.AssignedTo;
+        const remarks = this.parseRemarksInfo(sourceItem.ProcessData, firstAssignedUserId, firstAssignee ? firstAssignee.EMail : undefined);
 
         // 7. Validate File Reference
         const fileRef = sourceItem.FileRef0;
@@ -216,7 +336,265 @@ export class EsignDataService {
             signerName: assigneeName,
             isDownloadable: isDownloadable,
             isSecretaryOnly: isSecretaryOnly,
+            taskStatus: item.Status,
+            isCcViewer: isCcViewer,
+            remarksArea: remarks.area,
+            remarksLabel: remarks.label,
         };
+    }
+
+    /**
+     * Remarks area (ProcessData.RemarksArea) and the approval-box cell label of the given approver
+     * (ProcessSignature[].RemarksLabel), matched by user ID, else by email (IDs can differ between sites).
+     * Both are undefined for requests without a remarks row or unreadable data.
+     */
+    public static parseRemarksInfo(processData: string, approverUserId: number | undefined, approverEmail?: string): { area?: IRemarksArea; label?: string } {
+        if (!processData) return {};
+        try {
+            const parsed = JSON.parse(processData);
+            const a = parsed.RemarksArea;
+            const valid = a && [a.PageNo, a.Left, a.Top, a.Width, a.Height, a.FontSize].every((v: unknown) => typeof v === "number" && isFinite(v as number));
+            const signers: { userId?: number; emailApprover?: string; RemarksLabel?: string }[] = Array.isArray(parsed.ProcessSignature) ? parsed.ProcessSignature : [];
+            const email = (approverEmail || "").toLowerCase();
+            const signer = signers.filter(s => approverUserId !== undefined && s.userId === approverUserId)[0] ||
+                (email ? signers.filter(s => (s.emailApprover || "").toLowerCase() === email)[0] : undefined);
+            return {
+                area: valid && a.Width > 0 && a.Height > 0 && a.FontSize > 0 ? a as IRemarksArea : undefined,
+                label: signer && signer.RemarksLabel ? signer.RemarksLabel : undefined
+            };
+        } catch (err) {
+            console.warn("Could not read the remarks area from ProcessData.", err);
+            return {};
+        }
+    }
+
+    /**
+     * Current remarks state of a process (Process list column RemarksData). An empty column gives a fresh state.
+     * Throws when the request fails (e.g. the RemarksData column does not exist), so no remark is written
+     * without its position being tracked.
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     * @param processId - ID of the item in the Process list
+     */
+    public static async getRemarksState(sp: SPFI, processId: number): Promise<IRemarksState> {
+        const item: { RemarksData?: string } = await sp.web.lists.getByTitle(LIST_PROCESS).items
+            .getById(processId)
+            .select("RemarksData")();
+        const fresh: IRemarksState = { mainLinesUsed: 0, entries: [] };
+        if (!item.RemarksData) return fresh;
+        try {
+            const parsed = JSON.parse(item.RemarksData) as IRemarksState;
+            return {
+                mainLinesUsed: Number(parsed.mainLinesUsed) || 0,
+                annexPage: parsed.annexPage ? Number(parsed.annexPage) : undefined,
+                annexLinesUsed: parsed.annexLinesUsed ? Number(parsed.annexLinesUsed) : undefined,
+                entries: Array.isArray(parsed.entries) ? parsed.entries : []
+            };
+        } catch {
+            throw new Error("RemarksData of this request is not valid JSON.");
+        }
+    }
+
+    /**
+     * Saves the remarks state of a process (Process list column RemarksData).
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     * @param processId - ID of the item in the Process list
+     * @param state - State returned by PdfUtils.writeRemark
+     */
+    public static async saveRemarksState(sp: SPFI, processId: number, state: IRemarksState): Promise<void> {
+        await sp.web.lists.getByTitle(LIST_PROCESS).items.getById(processId).update({ RemarksData: JSON.stringify(state) });
+    }
+
+    /**
+     * True when the user holds the FIN_CC role in the Approval Map and the process is a Finance batch
+     * (non-empty BatchId, file under a Finance library). Errors (e.g. a missing Role or BatchId column) return false.
+     *
+     * @param sp - Initialized SPFI object (eSign site: Approval Map and Approvals Process)
+     * @param userId - SharePoint user ID of the current user on the eSign site
+     * @param processId - ID of the item in the Process list
+     */
+    public static async isFinCcViewer(sp: SPFI, userId: number, processId: number): Promise<boolean> {
+        try {
+            const [hasRole, process] = await Promise.all([
+                this.hasFinCcRole(sp, userId),
+                sp.web.lists.getByTitle(LIST_PROCESS).items
+                    .getById(processId)
+                    .select("BatchId", "FileRef0")() as Promise<{ BatchId?: string; FileRef0?: string }>
+            ]);
+            return hasRole && !!(process.BatchId || "").trim() && isFinancePath(process.FileRef0 || "");
+        } catch (err) {
+            console.warn(`Could not check the ${FIN_CC_ROLE} role for process ${processId}.`, err);
+            return false;
+        }
+    }
+
+    /**
+     * True when the user has an Approval Map row with Role = FIN_CC (Official = the user).
+     * Errors (e.g. a missing Role column) return false.
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     * @param userId - SharePoint user ID of the user on the eSign site
+     */
+    public static async hasFinCcRole(sp: SPFI, userId: number): Promise<boolean> {
+        try {
+            const rows: { Id: number }[] = await sp.web.lists.getByTitle(LIST_APPROVAL_MAP).items
+                .select("Id", "Official/Id")
+                .expand("Official")
+                .filter(`Role eq '${escapeODataString(FIN_CC_ROLE)}' and Official/Id eq ${userId}`)
+                .top(1)();
+            return rows.length > 0;
+        } catch (err) {
+            console.warn(`Could not check the ${FIN_CC_ROLE} role.`, err);
+            return false;
+        }
+    }
+
+    /**
+     * BatchId of each given process that has one. Errors (e.g. a missing BatchId column) return an empty map,
+     * so callers simply show no batch information.
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     * @param processIds - IDs of items in the Process list
+     */
+    public static async getBatchIdsForProcesses(sp: SPFI, processIds: number[]): Promise<Map<number, string>> {
+        const map = new Map<number, string>();
+        const ids = processIds.filter((id, index) => !!id && processIds.indexOf(id) === index);
+        if (ids.length === 0) return map;
+        try {
+            const results = await Promise.all(chunk(ids, BATCH_FILTER_CHUNK_SIZE).map(group =>
+                sp.web.lists.getByTitle(LIST_PROCESS).items
+                    .select("Id", "BatchId")
+                    .filter(group.map(id => `Id eq ${id}`).join(" or "))
+                    .top(BATCH_QUERY_TOP)() as Promise<{ Id: number; BatchId?: string }[]>
+            ));
+            results.forEach(items => items.forEach(p => {
+                const batchId = (p.BatchId || "").trim();
+                if (batchId) map.set(p.Id, batchId);
+            }));
+        } catch (err) {
+            console.warn("Could not read BatchId for the listed processes.", err);
+        }
+        return map;
+    }
+
+    /**
+     * Approval progress of each given process, from its tasks: current step (StepApprover of the Pending task),
+     * total steps, approved count, who it is waiting for, and a task to open. Errors return an empty map.
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     * @param processIds - IDs of items in the Process list
+     */
+    public static async getProcessProgress(sp: SPFI, processIds: number[]): Promise<Map<number, IProcessProgress>> {
+        const map = new Map<number, IProcessProgress>();
+        const ids = processIds.filter((id, index) => !!id && processIds.indexOf(id) === index);
+        if (ids.length === 0) return map;
+
+        interface IProgressTaskRow {
+            Id: number;
+            Created: string;
+            Status: string;
+            StepApprover?: number | string;
+            TotalApprover?: number | string;
+            ProcessID?: IPersonRef;
+            AssignedTo?: { Title?: string } | { Title?: string }[];
+        }
+
+        try {
+            const results = await Promise.all(chunk(ids, BATCH_FILTER_CHUNK_SIZE).map(group =>
+                sp.web.lists.getByTitle(LIST_TASKS).items
+                    .select("Id", "Created", "Status", "StepApprover", "TotalApprover", "ProcessID/Id", "AssignedTo/Title")
+                    .expand("ProcessID", "AssignedTo")
+                    .filter(group.map(id => `ProcessID/Id eq ${id}`).join(" or "))
+                    .orderBy("Created", true)
+                    .top(BATCH_QUERY_TOP)() as Promise<IProgressTaskRow[]>
+            ));
+
+            const toNumber = (v: number | string | undefined): number | undefined => {
+                const n = typeof v === "number" ? v : parseInt(v || "", 10);
+                return isNaN(n) ? undefined : n;
+            };
+
+            const pendingChosen = new Set<number>();
+            results.forEach(items => items.forEach(t => {
+                if (!t.ProcessID || !t.ProcessID.Id) return;
+                const progress = map.get(t.ProcessID.Id) || { approvedCount: 0, waitingFor: [] };
+                const total = toNumber(t.TotalApprover);
+                if (total !== undefined) progress.totalSteps = Math.max(progress.totalSteps || 0, total);
+                if (t.Status === "Approved") progress.approvedCount++;
+                if (t.Status === "Pending") {
+                    const step = toNumber(t.StepApprover);
+                    if (step !== undefined && (progress.step === undefined || step < progress.step)) progress.step = step;
+                    const assignee = Array.isArray(t.AssignedTo) ? t.AssignedTo[0] : t.AssignedTo;
+                    if (assignee && assignee.Title && progress.waitingFor.indexOf(assignee.Title) === -1) progress.waitingFor.push(assignee.Title);
+                    // Earliest Pending task wins (rows are ordered by Created ascending)
+                    if (!pendingChosen.has(t.ProcessID.Id)) { progress.openTaskId = t.Id; pendingChosen.add(t.ProcessID.Id); }
+                } else if (!pendingChosen.has(t.ProcessID.Id)) {
+                    progress.openTaskId = t.Id; // latest non-Pending task until a Pending one is found
+                }
+                map.set(t.ProcessID.Id, progress);
+            }));
+        } catch (err) {
+            console.warn("Could not read approval progress for the listed processes.", err);
+        }
+        return map;
+    }
+
+    /**
+     * Finance batches that still have at least one Processing document, for the FIN_CC overview.
+     * Every document of such a batch is returned (also those already completed), ordered by Id;
+     * batches are ordered newest first. Throws on query errors.
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     */
+    public static async getActiveFinanceBatches(sp: SPFI): Promise<ICcBatch[]> {
+        const active: { BatchId?: string; FileRef0?: string }[] = await sp.web.lists.getByTitle(LIST_PROCESS).items
+            .select("BatchId", "FileRef0")
+            .filter("Status eq 'Processing'")
+            .top(BATCH_QUERY_TOP)();
+
+        const batchIds: string[] = [];
+        active.forEach(p => {
+            const batchId = (p.BatchId || "").trim();
+            if (batchId && isFinancePath(p.FileRef0 || "") && batchIds.indexOf(batchId) === -1) batchIds.push(batchId);
+        });
+        if (batchIds.length === 0) return [];
+
+        const results = await Promise.all(chunk(batchIds, BATCH_FILTER_CHUNK_SIZE).map(group =>
+            sp.web.lists.getByTitle(LIST_PROCESS).items
+                .select("Id", "Title", "Status", "Created", "FileRef0", "BatchId", "Requestor/Id", "Requestor/Title")
+                .expand("Requestor")
+                .filter(group.map(id => `BatchId eq '${escapeODataString(id)}'`).join(" or "))
+                .orderBy("Id", true)
+                .top(BATCH_QUERY_TOP)() as Promise<(ICcBatchDocument & { BatchId?: string })[]>
+        ));
+
+        const byBatch = new Map<string, ICcBatchDocument[]>();
+        results.forEach(items => items.forEach(({ BatchId, ...doc }) => {
+            const batchId = (BatchId || "").trim();
+            if (!batchId) return;
+            const docs = byBatch.get(batchId) || [];
+            docs.push(doc);
+            byBatch.set(batchId, docs);
+        }));
+
+        const batches: ICcBatch[] = [];
+        byBatch.forEach((documents, batchId) => {
+            documents.sort((a, b) => a.Id - b.Id);
+            const first = documents[0];
+            batches.push({
+                batchId,
+                documents,
+                requestorName: first.Requestor ? first.Requestor.Title : "",
+                created: first.Created
+            });
+        });
+        return batches.sort((a, b) => Date.parse(b.created) - Date.parse(a.created));
+    }
+
+    /** True for task statuses that can be opened view-only (Approved, Rejected). */
+    public static isCompletedTaskStatus(status: string | undefined): boolean {
+        return status === 'Approved' || status === 'Rejected';
     }
 
     /**
@@ -264,9 +642,8 @@ export class EsignDataService {
             let title = "Access Denied";
             let message = "This document cannot be accessed.";
 
-            if (item.Status === 'Approved' || item.Status === 'Rejected') {
-                title = "Action Already Taken";
-                message = `This document has already been ${item.Status.toLowerCase()}.`;
+            if (this.isCompletedTaskStatus(item.Status)) {
+                return { isValid: false, error: this.getCompletedTaskError(item.Status) };
             } else if (item.Status === 'Canceled') {
                 title = "Cancelled";
                 message = "This request has been cancelled by the requestor/system.";
@@ -282,6 +659,11 @@ export class EsignDataService {
         }
 
         return { isValid: true };
+    }
+
+    /** "Action Already Taken" dialog content for an Approved or Rejected task. */
+    public static getCompletedTaskError(status: string): { title: string; message: string } {
+        return { title: "Action Already Taken", message: `This document has already been ${status.toLowerCase()}.` };
     }
 
     /**
@@ -301,8 +683,10 @@ export class EsignDataService {
             return undefined;
         }
 
-        const notes: string = process.Notes || "";
-        const isSystemCancel = notes.indexOf(SYSTEM_CANCEL_PREFIX) === 0;
+        const notes: string = (process.Notes || "").trim();
+        // The Initiate flow (older versions) writes "initiate not found" without the system prefix
+        const isFlowNotFound = notes.toLowerCase() === FLOW_NOT_FOUND_NOTE;
+        const isSystemCancel = notes.indexOf(SYSTEM_CANCEL_PREFIX) === 0 || isFlowNotFound;
 
         return {
             documentName: process.FileRef0 ? process.FileRef0.split('/').pop() : "Document",
@@ -311,7 +695,10 @@ export class EsignDataService {
                 day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'
             }),
             isSystemCancel: isSystemCancel,
-            reason: isSystemCancel ? notes.substring(SYSTEM_CANCEL_PREFIX.length).trim() : undefined
+            reason: isFlowNotFound
+                ? "Document not found when the request was started (moved, renamed or deleted)"
+                : isSystemCancel ? notes.substring(SYSTEM_CANCEL_PREFIX.length).trim() : undefined,
+            explanation: explainCancel(notes)
         };
     }
 
@@ -335,7 +722,11 @@ export class EsignDataService {
             { label: "Canceled by", value: info.canceledBy },
             { label: "Canceled on", value: info.canceledOn }
         ];
-        if (info.reason) {
+        if (info.explanation) {
+            details.push({ label: "Reason", value: info.explanation.title });
+            details.push({ label: "What happened", value: info.explanation.whatHappened });
+            details.push({ label: "What to do", value: info.explanation.forApprover });
+        } else if (info.reason) {
             details.push({ label: "Reason", value: info.reason });
         }
 
@@ -457,7 +848,7 @@ export class EsignDataService {
 
         // 2. Get Process Item by FileRef
         const processItems = await sp.web.lists.getByTitle(LIST_PROCESS).items
-            .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex")
+            .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex", "ProcessData", "Notes")
             .expand("Requestor")
             .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}'`)
             .orderBy("Created", false)(); // Fetch all matching revisions
@@ -483,7 +874,7 @@ export class EsignDataService {
         } else if (currentHash) {
             // Case 3: Not found by FileRef, try finding by Hash (FileRef Changed -> "nama document berubah")
             const hashItems = await sp.web.lists.getByTitle(LIST_PROCESS).items
-                .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex")
+                .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex", "ProcessData", "Notes")
                 .expand("Requestor")
                 .filter(`HashHex eq '${currentHash}'`)
                 .orderBy("Created", false)();
@@ -511,6 +902,7 @@ export class EsignDataService {
                     "Modified",
                     "AssignedTo/Title",
                     "Comments",
+                    "ResponseData",
                     "ProcessID/Id",
                     "StepApprover",
                     "TotalApprover"
@@ -519,14 +911,8 @@ export class EsignDataService {
                 .filter(`ProcessID/Id eq ${processItem.Id}`)
                 .orderBy("Created", true)();
 
-            return {
-                process: {
-                    ...processItem,
-                    OriginFilename: processItem.FileRef0 ? processItem.FileRef0.split('/').pop() : "Unknown.pdf"
-                },
-                isHashMatch: isHashMatch,
-                isFilenameChanged: isFilenameChanged,
-                tasks: tasks.map(t => {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const logTasks: any[] = tasks.map(t => {
                     let assignees = [];
                     if (Array.isArray(t.AssignedTo)) {
                         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -543,10 +929,21 @@ export class EsignDataService {
 
                         status: t.Status,
                         createdOn: t.Created,
-                        completedOn: (t.Status === 'Approved' || t.Status === 'Rejected') ? t.Modified : null,
+                        completedOn: decisionTime(t) || null,
                         comments: t.Comments
                     };
-                })
+                });
+
+            return {
+                process: {
+                    ...processItem,
+                    OriginFilename: processItem.FileRef0 ? processItem.FileRef0.split('/').pop() : "Unknown.pdf"
+                },
+                isHashMatch: isHashMatch,
+                isFilenameChanged: isFilenameChanged,
+                // Approvers whose turn has not come yet follow as "Waiting" rows
+                tasks: this.withRouteTotal(logTasks, processItem.ProcessData)
+                    .concat(this.getUpcomingLogSteps(processItem.ProcessData, logTasks, processItem.Status))
             };
         } catch (err) {
             console.error("Error fetching tasks for log:", err);
@@ -560,6 +957,65 @@ export class EsignDataService {
                 isFilenameChanged: isFilenameChanged,
                 tasks: []
             };
+        }
+    }
+
+    /**
+     * Shows each log row against the current route length (ProcessData.ProcessSignature), so earlier tasks read
+     * "1 of 2" after an approver was removed; a row past the route (a removed, canceled step) keeps its own step.
+     */
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    private static withRouteTotal(logTasks: any[], processData: string): any[] {
+        let routeLength = 0;
+        try {
+            const signers = JSON.parse(processData || '').ProcessSignature;
+            routeLength = Array.isArray(signers) ? signers.length : 0;
+        } catch {
+            routeLength = 0;
+        }
+        if (!routeLength) return logTasks;
+        return logTasks.map(t => ({ ...t, totalSteps: Math.max(routeLength, parseInt(String(t.step), 10) || 0) }));
+    }
+
+    /**
+     * Approvers of a Processing request whose task is not created yet, as "Waiting" log rows: every step
+     * after the highest step that already has a task, in ProcessData.ProcessSignature order (step N =
+     * ProcessSignature[N - 1]). Returns [] for other statuses or unreadable ProcessData.
+     *
+     * @param processData - ProcessData JSON of the process
+     * @param logTasks - Log rows of the existing tasks (step / totalSteps)
+     * @param processStatus - Status of the process
+     */
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    private static getUpcomingLogSteps(processData: string, logTasks: any[], processStatus: string): any[] {
+        if (processStatus !== 'Processing' || !processData) return [];
+        try {
+            const signers: { displayNameApprover?: string }[] = JSON.parse(processData).ProcessSignature || [];
+            if (!Array.isArray(signers) || signers.length === 0) return [];
+
+            const toNumber = (v: unknown): number => parseInt(String(v), 10) || 0;
+            const lastStep = logTasks.reduce((max: number, t) => Math.max(max, toNumber(t.step)), 0);
+            // The route in ProcessData is current (Manage Approvers rewrites it); older tasks keep their original total
+            const total = signers.length;
+
+            const rows = [];
+            for (let step = lastStep + 1; step <= Math.min(total, signers.length); step++) {
+                rows.push({
+                    assignedTo: [{ title: signers[step - 1].displayNameApprover || 'Approver', id: 0 }],
+                    type: "Sign",
+                    step,
+                    totalSteps: total,
+                    status: 'Waiting',
+                    createdOn: null,
+                    completedOn: null,
+                    comments: '',
+                    isUpcoming: true
+                });
+            }
+            return rows;
+        } catch (err) {
+            console.warn("Could not read upcoming approvers from ProcessData.", err);
+            return [];
         }
     }
 
@@ -620,7 +1076,7 @@ export class EsignDataService {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     public static async getProcessesByFileRef(fileRef: string, sp: SPFI): Promise<any[]> {
         return sp.web.lists.getByTitle(LIST_PROCESS).items
-            .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex", "ProcessData")
+            .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex", "ProcessData", "Notes")
             .expand("Requestor")
             .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}'`)
             .orderBy("Created", false)(); // Descending to see latest first
@@ -640,7 +1096,7 @@ export class EsignDataService {
         if (fileRef) {
             promises.push(
                 sp.web.lists.getByTitle(LIST_PROCESS).items
-                    .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex", "ProcessData")
+                    .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex", "ProcessData", "Notes")
                     .expand("Requestor")
                     .filter(`FileRef0 eq '${fileRef.replace(/'/g, "''")}'`)
                     .orderBy("Created", false)()
@@ -651,7 +1107,7 @@ export class EsignDataService {
         if (hashHex) {
             promises.push(
                 sp.web.lists.getByTitle(LIST_PROCESS).items
-                    .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex", "ProcessData")
+                    .select("Id", "Title", "Status", "Created", "Requestor/Title", "Requestor/EMail", "FileRef0", "HashHex", "ProcessData", "Notes")
                     .expand("Requestor")
                     .filter(`HashHex eq '${hashHex}'`)
                     .orderBy("Created", false)()
@@ -690,6 +1146,7 @@ export class EsignDataService {
                 "Modified",
                 "AssignedTo/Title",
                 "Comments",
+                "ResponseData",
                 "ProcessID/Id",
                 "StepApprover",
                 "TotalApprover"
@@ -720,8 +1177,9 @@ export class EsignDataService {
                 "ProcessID/isDownloadable",
                 "ProcessID/GUID",
                 "AssignedTo/Title",
-                "AssignedTo/Id"
-
+                "AssignedTo/Id",
+                "StepApprover",
+                "TotalApprover"
             )
             .expand("ProcessID", "AssignedTo")
             .filter(`Status eq 'Pending' and AssignedTo/Id eq ${currentUser.Id}`)
@@ -787,6 +1245,108 @@ export class EsignDataService {
     }
 
     /**
+     * Approval history of a user: Approved and Rejected tasks where the user is the (first) approver or executed the
+     * decision as a delegate, newest decision first (at most APPROVAL_HISTORY_TOP tasks). Requestor and current
+     * document status come from the Process list; a failure there only leaves them empty.
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     * @param userId - SharePoint user ID of the user on the eSign site
+     */
+    public static async getMyApprovalHistory(sp: SPFI, userId: number): Promise<IApprovalHistoryItem[]> {
+        interface IHistoryTaskRow {
+            Id: number;
+            Status: string;
+            Modified: string;
+            Comments?: string;
+            StepApprover?: number | string;
+            TotalApprover?: number | string;
+            ProcessID?: { Id: number; Title?: string; FileRef0?: string };
+            AssignedTo?: { Id: number; Title?: string } | { Id: number; Title?: string }[];
+            executedById?: { Id: number; Title?: string };
+            ResponseData?: string;
+        }
+
+        const tasks: IHistoryTaskRow[] = await sp.web.lists.getByTitle(LIST_TASKS).items
+            .select("Id", "Status", "Modified", "Comments", "ResponseData", "StepApprover", "TotalApprover",
+                "ProcessID/Id", "ProcessID/Title", "ProcessID/FileRef0",
+                "AssignedTo/Id", "AssignedTo/Title", "executedById/Id", "executedById/Title")
+            .expand("ProcessID", "AssignedTo", "executedById")
+            .filter(`(Status eq 'Approved' or Status eq 'Rejected') and (AssignedTo/Id eq ${userId} or executedById/Id eq ${userId})`)
+            .orderBy("Modified", false)
+            .top(APPROVAL_HISTORY_TOP)();
+
+        const toNumber = (v: number | string | undefined): number | undefined => {
+            const n = typeof v === "number" ? v : parseInt(v || "", 10);
+            return isNaN(n) ? undefined : n;
+        };
+
+        const items: IApprovalHistoryItem[] = [];
+        tasks.forEach(t => {
+            if (!t.ProcessID || !t.ProcessID.Id) return;
+            const primary = Array.isArray(t.AssignedTo) ? t.AssignedTo[0] : t.AssignedTo;
+            const executor = t.executedById && t.executedById.Id ? t.executedById : undefined;
+            const isPrimary = !!primary && primary.Id === userId;
+            const executedByMe = !!executor && executor.Id === userId;
+            // Only a secondary assignee whose decision someone else took: not this user's approval
+            if (!isPrimary && !executedByMe) return;
+            items.push({
+                taskId: t.Id,
+                processId: t.ProcessID.Id,
+                processTitle: t.ProcessID.Title || "",
+                fileRef: t.ProcessID.FileRef0 || "",
+                decision: t.Status,
+                decidedOn: decisionTime(t) || t.Modified,
+                comments: t.Comments || "",
+                step: toNumber(t.StepApprover),
+                totalSteps: toNumber(t.TotalApprover),
+                onBehalfOf: !isPrimary && primary ? primary.Title : undefined,
+                decidedBy: isPrimary && executor && !executedByMe ? executor.Title : undefined,
+                decidedByMe: executedByMe || (isPrimary && !executor)
+            });
+        });
+
+        // Requestor, current document status and download setting of each process
+        const ids = items.map(i => i.processId).filter((id, index, all) => all.indexOf(id) === index);
+        try {
+            const results = await Promise.all(chunk(ids, BATCH_FILTER_CHUNK_SIZE).map(group =>
+                sp.web.lists.getByTitle(LIST_PROCESS).items
+                    .select("Id", "Status", "isDownloadable", "Requestor/Title")
+                    .expand("Requestor")
+                    .filter(group.map(id => `Id eq ${id}`).join(" or "))
+                    .top(BATCH_QUERY_TOP)() as Promise<{ Id: number; Status?: string; isDownloadable?: string; Requestor?: { Title?: string } }[]>
+            ));
+            const byId = new Map<number, { Status?: string; isDownloadable?: string; Requestor?: { Title?: string } }>();
+            results.forEach(rows => rows.forEach(p => byId.set(p.Id, p)));
+            items.forEach(i => {
+                const p = byId.get(i.processId);
+                if (!p) return;
+                i.documentStatus = p.Status;
+                i.requestorName = p.Requestor ? p.Requestor.Title : undefined;
+                i.isDownloadable = p.isDownloadable !== "false";
+            });
+        } catch (err) {
+            console.warn("Could not read process details for the approval history.", err);
+        }
+        return items;
+    }
+
+    /**
+     * UniqueId of a file (for the view-only Embed.aspx link), or undefined when it cannot be read.
+     *
+     * @param sp - Initialized SPFI object
+     * @param fileRef - Server-relative URL of the file
+     */
+    public static async getFileUniqueId(sp: SPFI, fileRef: string): Promise<string | undefined> {
+        try {
+            const file: { UniqueId: string } = await Web([sp.web, getSiteUrlFromPath(fileRef)]).getFileByServerRelativePath(fileRef).select("UniqueId")();
+            return file.UniqueId;
+        } catch (err) {
+            console.warn(`Could not fetch UniqueId for file: ${fileRef}`, err);
+            return undefined;
+        }
+    }
+
+    /**
      * Fetches processing requests initiated by the current user
      * @param sp - Initialized SPFI object
      */
@@ -807,5 +1367,189 @@ export class EsignDataService {
             .expand("Requestor")
             .filter(`Status eq 'Processing' and Requestor/Id eq ${currentUser.Id}`)
             .orderBy("Created", false)();
+    }
+
+    /**
+     * Reads BatchId and BatchMode of one process.
+     * Kept separate from getFileAndMetadata so a missing BatchId column never breaks the single-document load.
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     * @param processId - ID of the item in the Process list
+     * @returns Batch info, or undefined when the column is missing, the value is empty, or the request fails
+     */
+    public static async getBatchInfo(sp: SPFI, processId: number): Promise<IBatchInfo | undefined> {
+        try {
+            const process: { BatchId?: string; BatchMode?: string } = await sp.web.lists
+                .getByTitle(LIST_PROCESS).items
+                .getById(processId)
+                .select("BatchId", "BatchMode")();
+
+            const batchId = (process.BatchId || "").trim();
+            if (!batchId) {
+                return undefined;
+            }
+
+            return { batchId, batchMode: (process.BatchMode || "").trim() };
+        } catch (err) {
+            console.warn(`Could not read BatchId for process ${processId}; using single-document mode.`, err);
+            return undefined;
+        }
+    }
+
+    /**
+     * Fetches all Process items of a batch, ordered by Id ascending.
+     * Throws when the request fails (e.g. the BatchId column does not exist); callers fall back to single-document mode.
+     *
+     * @param sp - Initialized SPFI object (eSign site)
+     * @param batchId - BatchId value shared by the batch processes
+     */
+    public static async getBatchProcesses(sp: SPFI, batchId: string): Promise<IBatchProcess[]> {
+        const items: IBatchProcess[] = await sp.web.lists.getByTitle(LIST_PROCESS).items
+            .select("Id", "Title", "FileRef0", "Status", "BatchMode")
+            .filter(`BatchId eq '${escapeODataString(batchId)}'`)
+            .orderBy("Id", true)
+            .top(BATCH_QUERY_TOP)();
+
+        return items.map(p => ({
+            Id: p.Id,
+            Title: p.Title,
+            FileRef0: p.FileRef0,
+            Status: p.Status,
+            BatchMode: p.BatchMode || undefined
+        }));
+    }
+
+    /**
+     * Fetches tasks of any status in the Tasks list for the given processes where the current user
+     * is in AssignedTo or Secretary, so tabs already Approved, Rejected, or Canceled are shown too.
+     * Process IDs are chunked into "ProcessID/Id eq a or ..." filters.
+     *
+     * @param sp - Initialized SPFI object
+     * @param tasksListId - ID of the Tasks list (form context list)
+     * @param processIds - Process IDs of the batch
+     * @param currentUserId - SharePoint user ID of the current user
+     * @param includeOthers - FIN_CC viewer: for a process without a task of the user, return every task of that process
+     */
+    public static async getUserTasksForProcesses(
+        sp: SPFI,
+        tasksListId: string,
+        processIds: number[],
+        currentUserId: number,
+        includeOthers: boolean = false
+    ): Promise<IBatchTaskRow[]> {
+        const uniqueIds = processIds.filter((id, index) => !!id && processIds.indexOf(id) === index);
+        if (uniqueIds.length === 0) {
+            return [];
+        }
+
+        interface ITaskQueryRow {
+            Id: number;
+            Created: string;
+            Status: string;
+            ProcessID?: IPersonRef;
+            AssignedTo?: IPersonRef | IPersonRef[];
+            Secretary?: IPersonRef | IPersonRef[];
+        }
+
+        const groups = chunk(uniqueIds, BATCH_FILTER_CHUNK_SIZE);
+        const results = await Promise.all(groups.map(group => {
+            const processFilter = group.map(id => `ProcessID/Id eq ${id}`).join(" or ");
+            return sp.web.lists.getById(tasksListId).items
+                .select("Id", "Created", "Status", "ProcessID/Id", "AssignedTo/Id", "Secretary/Id")
+                .expand("ProcessID", "AssignedTo", "Secretary")
+                .filter(processFilter)
+                .top(BATCH_QUERY_TOP)() as Promise<ITaskQueryRow[]>;
+        }));
+
+        const rows: IBatchTaskRow[] = [];
+        const otherRows: IBatchTaskRow[] = [];
+        results.forEach(items => {
+            items.forEach(t => {
+                if (!t.ProcessID || !t.ProcessID.Id) return;
+                const row: IBatchTaskRow = { Id: t.Id, Created: t.Created, Status: t.Status, ProcessId: t.ProcessID.Id };
+                if (personFieldContains(t.AssignedTo, currentUserId) || personFieldContains(t.Secretary, currentUserId)) rows.push(row);
+                else if (includeOthers) otherRows.push(row);
+            });
+        });
+        // The user's own task wins for its process; other users' tasks only fill processes without one.
+        const ownProcessIds = new Set(rows.map(r => r.ProcessId));
+        return rows.concat(otherRows.filter(r => !ownProcessIds.has(r.ProcessId)));
+    }
+
+    /**
+     * Batch discovery for an entry task: getBatchInfo → getBatchProcesses →
+     * getUserTasksForProcesses → buildBatchTabs. Returns undefined when the process has
+     * no BatchId or when `isStale()` reports that the result is no longer wanted.
+     * Query errors are thrown; the caller stays in single-document mode.
+     *
+     * @param sp - SPFI used for the entry load (Approvals Process and Tasks list)
+     * @param tasksListId - ID of the Tasks list (form context list)
+     * @param entryProcessId - Process ID of the entry task
+     * @param entryTaskId - ID of the entry task
+     * @param isStale - Checked after each request
+     * @param asCcViewer - FIN_CC viewer: every document of the batch gets a tab, not only those with a task of the user
+     */
+    public static async discoverBatch(
+        sp: SPFI,
+        tasksListId: string,
+        entryProcessId: number,
+        entryTaskId: number,
+        isStale: () => boolean,
+        asCcViewer: boolean = false
+    ): Promise<IBatchDiscoveryResult | undefined> {
+        const batchInfo = await this.getBatchInfo(sp, entryProcessId);
+        if (!batchInfo || isStale()) return undefined;
+
+        const processes = await this.getBatchProcesses(sp, batchInfo.batchId);
+        if (isStale()) return undefined;
+
+        // SharePoint user ID on the Tasks list site, as compared by validateTaskAccess.
+        const currentUser = await sp.web.currentUser();
+        if (isStale()) return undefined;
+
+        const tasks = await this.getUserTasksForProcesses(sp, tasksListId, processes.map(p => p.Id), currentUser.Id, asCcViewer);
+        if (isStale()) return undefined;
+
+        const entryProcess = processes.find(p => p.Id === entryProcessId);
+        return {
+            tabs: buildBatchTabs(processes, tasks, entryTaskId),
+            batchMode: batchInfo.batchMode || (entryProcess && entryProcess.BatchMode) || ""
+        };
+    }
+
+    /**
+     * Re-reads one task and its process status (used when returning to a tab).
+     *
+     * @param sp - Initialized SPFI object
+     * @param tasksListId - ID of the Tasks list (form context list)
+     * @param taskId - ID of the task item
+     * @returns Task status, process ID and status, and the validateTaskAccess error if access is no longer valid
+     */
+    public static async getTaskStatusSnapshot(sp: SPFI, tasksListId: string, taskId: number): Promise<ITaskStatusSnapshot> {
+        const [item, currentUser] = await Promise.all([
+            sp.web.lists.getById(tasksListId).items
+                .getById(taskId)
+                .select("Status", "ProcessID/Id", "AssignedTo/Id", "Secretary/Id")
+                .expand("ProcessID", "AssignedTo", "Secretary")(),
+            sp.web.currentUser()
+        ]);
+
+        const processId: number = item.ProcessID && item.ProcessID.Id ? item.ProcessID.Id : 0;
+        let processStatus = "";
+        if (processId) {
+            const process: { Status?: string } = await sp.web.lists.getByTitle(LIST_PROCESS).items
+                .getById(processId)
+                .select("Status")();
+            processStatus = process.Status || "";
+        }
+
+        const validation = this.validateTaskAccess(item, currentUser);
+
+        return {
+            taskStatus: item.Status || "",
+            processId,
+            processStatus,
+            accessError: !validation.isValid && validation.error ? validation.error : undefined
+        };
     }
 }

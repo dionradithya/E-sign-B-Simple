@@ -8,6 +8,7 @@ import { LIST_APPROVAL_MAP } from "../constants";
 export interface IApprovalMapItem {
   Id: number;
   Title: string; // Role / Description
+  Role: string; // Role code used to auto-fill approval-box cells (single line of text)
   Approver: {
     Id: number;
     Title: string;
@@ -24,7 +25,7 @@ export class ApprovalService {
     this._sp = sp;
   }
 
-  // Translate UPN guest (user_domain.com#EXT#@tenant.onmicrosoft.com) jadi email asli
+  // Translate a guest UPN (user_domain.com#EXT#@tenant.onmicrosoft.com) back to the real email
   private upnToEmail(upn: string): string {
     const match = upn.match(/^(.+)#ext#@/i);
     if (!match) return upn;
@@ -33,7 +34,7 @@ export class ApprovalService {
     return i !== -1 ? raw.substring(0, i) + "@" + raw.substring(i + 1) : raw;
   }
 
-  // Ambil email dari person field: EMail kalau ada (internal), else parse dari Name (guest)
+  // Get the email from a person field: use EMail when present (internal), otherwise parse it from Name (guest)
   private resolveEmail(user: { EMail?: string; Name?: string } | undefined): string {
     if (!user) return "";
     if (user.EMail) return user.EMail;
@@ -50,6 +51,7 @@ export class ApprovalService {
         .items.select(
           "Id",
           "Title",
+          "Role",
           "Official/Id",
           "Official/Title",
           "Official/EMail",
@@ -71,6 +73,7 @@ export class ApprovalService {
           return {
             Id: item.Id,
             Title: item.Title,
+            Role: item.Role ?? "",
             Approver: {
               Id: item.Official.Id,
               Title: item.Official.Title,
@@ -80,7 +83,7 @@ export class ApprovalService {
             Secretaries: secretaryEmails,
           };
         });
-    } catch (err) {
+    } catch {
       return [];
     }
   }

@@ -33,3 +33,190 @@
     }
   }
 }
+// Table container shared by all sections
+.tableCard {
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+  border-radius: 2px;
+  overflow: hidden;
+  background-color: #fff;
+}
+
+.countPill {
+  display: inline-block;
+  min-width: 20px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background-color: #e8f1fb;
+  color: #005a9e;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  line-height: 18px;
+}
+
+// Batch code chip, e.g. "B-3F2A9C · 3 docs"
+.batchChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.batchDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+// "Step 2 of 4 · Waiting: Name" on one line
+.stepCell {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+
+  strong {
+    font-weight: 600;
+    color: #323130;
+  }
+}
+
+.stepSep {
+  margin: 0 6px;
+  color: #a19f9d;
+}
+
+.stepWaiting {
+  color: #605e5c;
+}
+
+.actionPill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 12px;
+  background-color: #fff4ce;
+  color: #8a4300;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+// Group header of one batch in the Finance Batches (CC) table
+.batchHeader {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 8px 12px;
+  background-color: #faf9f8;
+  border-top: 1px solid #edebe9;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+
+  &:hover {
+    background-color: #f3f2f1;
+  }
+
+  &:focus-visible {
+    outline: 2px solid #0078d4;
+    outline-offset: -2px;
+  }
+}
+
+.batchChevron {
+  font-size: 12px;
+  color: #605e5c;
+}
+
+.batchMeta {
+  color: #605e5c;
+  white-space: nowrap;
+
+  strong {
+    color: #323130;
+    font-weight: 600;
+  }
+}
+
+.batchSpacer {
+  flex: 1 1 auto;
+}
+
+.batchProgress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #323130;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.progressTrack {
+  position: relative;
+  width: 72px;
+  height: 6px;
+  border-radius: 3px;
+  background-color: #edebe9;
+  overflow: hidden;
+}
+
+.progressFill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 3px;
+  background-color: #107c10;
+}
+
+// Decision filter of My Approval History (All / Approved / Rejected)
+.filterChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid #c8c6c4;
+  border-radius: 14px;
+  background-color: #fff;
+  color: #323130;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+
+  &:hover {
+    background-color: #f3f2f1;
+  }
+
+  &:focus-visible {
+    outline: 2px solid #0078d4;
+    outline-offset: 1px;
+  }
+}
+
+.filterChipActive {
+  border-color: #0078d4;
+  background-color: #e8f1fb;
+  color: #005a9e;
+
+  &:hover {
+    background-color: #deecf9;
+  }
+}
+
+.filterCount {
+  font-weight: 400;
+  color: #605e5c;
+  font-variant-numeric: tabular-nums;
+}

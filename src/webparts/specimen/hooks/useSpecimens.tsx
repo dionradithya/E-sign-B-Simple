@@ -146,7 +146,7 @@ export const useSpecimens = (context: WebPartContext | undefined, type?: string)
       itemUrlRef.current = blobUrl;
       setItems(blobUrl);
     } catch (err) {
-      console.error("❌ Gagal upload atau update metadata:", err);
+      console.error("❌ Failed to upload or update metadata:", err);
     } finally {
       setLoading(false);
     }

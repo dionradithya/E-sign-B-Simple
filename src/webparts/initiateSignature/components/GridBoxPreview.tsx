@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { IGridBox } from '../../../common/models/IEsignState';
-import { GRID_BOX_COLORS, computeGridBoxLayout, dotLeader, fitTextSize } from '../../../common/utils/GridBoxLayout';
+import { GRID_BOX_COLORS, computeGridBoxLayout, dotLeader, fitTextSize, remarksLineBaselines } from '../../../common/utils/GridBoxLayout';
 
 // Helvetica is what PdfUtils embeds; Arial has the same metrics as a fallback
 const FONT_FAMILY = 'Helvetica, Arial, sans-serif';
@@ -34,7 +34,7 @@ const GridBoxPreview: React.FC<{ box: IGridBox }> = ({ box }) => {
     }, []);
 
     const { w, h } = size;
-    const L = w > 0 && h > 0 ? computeGridBoxLayout(w, h, box.rows, box.cols) : undefined;
+    const L = w > 0 && h > 0 ? computeGridBoxLayout(w, h, box.rows, box.cols, !!box.remarks) : undefined;
 
     const textEl = (key: string, str: string, x: number, baseline: number, fontSize: number, color: string): React.ReactElement => (
         <text key={key} x={x} y={baseline} fontSize={fontSize} fontFamily={FONT_FAMILY} fontWeight={700} fill={color}>{str}</text>
@@ -76,6 +76,8 @@ const GridBoxPreview: React.FC<{ box: IGridBox }> = ({ box }) => {
                             </g>
                         ))}
 
+                        {/* Remarks row divider */}
+                        {L.remarks && <line x1={0} y1={L.remarks.top} x2={w} y2={L.remarks.top} />}
                     </g>
 
                     {/* Typed dots with optional fill-in values */}
@@ -103,6 +105,21 @@ const GridBoxPreview: React.FC<{ box: IGridBox }> = ({ box }) => {
                             </g>
                         );
                     }))}
+
+                    {/* Remarks row: label and dotted guide lines approvers' remarks are written on */}
+                    {L.remarks && (() => {
+                        const R = L.remarks;
+                        return (
+                            <g key="remarks">
+                                {textEl('remarks-label', 'Remarks:', L.padX, R.labelBaseline, R.labelSize, GRID_BOX_COLORS.text)}
+                                {remarksLineBaselines(R.area.height, R.fontSize).map((baseline, i) => (
+                                    <g key={`remarks-line-${i}`}>
+                                        {textEl('dots', dotLeader(R.area.width, R.fontSize, measureBold), R.area.x, R.area.y + baseline, R.fontSize, GRID_BOX_COLORS.text)}
+                                    </g>
+                                ))}
+                            </g>
+                        );
+                    })()}
                 </svg>
             )}
         </div>

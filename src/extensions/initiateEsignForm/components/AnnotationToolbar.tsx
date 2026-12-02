@@ -59,6 +59,8 @@ interface IAnnotationToolbarProps {
   onDownload?: () => void;
 
   isSecretaryOnly?: boolean;
+  /** Disables pen, text, undo, clear, APPROVE and REJECT. Rotate, download and Approval Log stay enabled. */
+  readOnly?: boolean;
 }
 
 const commonButtonRootStyle: IStyle = {
@@ -115,6 +117,8 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
   const currentColor = props.penColor || '#ff0000';
   const currentSize = props.penSize || 2;
   const currentTextSize = props.textSize || 14;
+  // When readOnly is absent this equals props.disabled, so existing behavior is unchanged.
+  const editDisabled = props.readOnly ? true : props.disabled;
 
   return (
     <Stack 
@@ -144,12 +148,12 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
                 { ...commonButtonStyles, root: { ...commonButtonRootStyle, backgroundColor: '#c7e0f4', borderColor: '#0078d4' } } 
                 : commonButtonStyles}
             onClick={() => props.onModeChange(props.currentMode === 'pen' ? 'view' : 'pen')}
-            disabled={props.disabled}
+            disabled={editDisabled}
         />
       </TooltipHost>
 
       {/* Pen Color Picker - Show when pen mode is active */}
-      {props.currentMode === 'pen' && (
+      {props.currentMode === 'pen' && !props.readOnly && (
         <>
           <div ref={colorButtonRef}>
             <TooltipHost content="Pen Color">
@@ -281,12 +285,12 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
                 { ...commonButtonStyles, root: { ...commonButtonRootStyle, backgroundColor: '#c7e0f4', borderColor: '#0078d4' } } 
                 : commonButtonStyles}
             onClick={() => props.onModeChange(props.currentMode === 'text' ? 'view' : 'text')}
-            disabled={props.disabled}
+            disabled={editDisabled}
         />
       </TooltipHost>
 
       {/* Text Size Picker - Show when text mode is active */}
-      {props.currentMode === 'text' && (
+      {props.currentMode === 'text' && !props.readOnly && (
         <>
           <div ref={textSizeButtonRef}>
             <TooltipHost content="Text Size">
@@ -367,7 +371,7 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
               iconProps={{ iconName: 'Undo' }}
               styles={commonButtonStyles}
               onClick={props.onUndo}
-              disabled={!props.canUndo || props.disabled}
+              disabled={!props.canUndo || editDisabled}
           />
       </TooltipHost>
 
@@ -376,7 +380,7 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
             iconProps={{ iconName: 'Delete' }} 
             styles={commonButtonStyles}
             onClick={props.onClear}
-            disabled={props.disabled}
+            disabled={editDisabled}
         />
       </TooltipHost>
 
@@ -432,7 +436,7 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
       {!props.isSecretaryOnly && (
         <DefaultButton 
             text="APPROVE"
-            disabled={props.disabled}
+            disabled={editDisabled}
             styles={{
                 root: { ...commonButtonRootStyle, borderColor: 'green', backgroundColor: '#e6ffec', minWidth: 80, width: 'auto', borderWidth: 2, 
                     selectors: { 
@@ -448,7 +452,7 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
                     backgroundColor: '#f3f2f1',
                     borderColor: '#e1dfdd',
                 },
-                label: { color: props.disabled ? '#a19f9d' : 'green', fontWeight: 'bold' }
+                label: { color: editDisabled ? '#a19f9d' : 'green', fontWeight: 'bold' }
             }}
             onClick={props.onApprove}
         />
@@ -457,7 +461,7 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
       {!props.isSecretaryOnly && (
         <DefaultButton 
             text="REJECT"
-            disabled={props.disabled}
+            disabled={editDisabled}
             styles={{
                 root: { ...commonButtonRootStyle, borderColor: 'red', backgroundColor: '#fde7e9', minWidth: 80, width: 'auto', borderWidth: 2, 
                     selectors: { 
@@ -473,7 +477,7 @@ export const AnnotationToolbar: React.FunctionComponent<IAnnotationToolbarProps>
                     backgroundColor: '#f3f2f1',
                     borderColor: '#e1dfdd',
                 },
-                label: { color: props.disabled ? '#a19f9d' : 'red', fontWeight: 'bold' }
+                label: { color: editDisabled ? '#a19f9d' : 'red', fontWeight: 'bold' }
             }}
             onClick={props.onReject}
         />

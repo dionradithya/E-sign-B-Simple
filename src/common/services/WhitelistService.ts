@@ -45,7 +45,7 @@ export class WhitelistService {
             return items.length > 0 ? (items[0] as IWhitelistItem) : undefined;
         } catch (err) {
             console.error(
-                `[WhitelistService] Error fetching whitelist item for email ${userEmail}:`,
+                "[WhitelistService] Error fetching whitelist item:",
                 err
             );
             return undefined;
@@ -154,9 +154,6 @@ export class WhitelistService {
                         "onPremisesExtensionAttributes"
                     )();
 
-                console.log("GRAPH USER", graphUser);
-                console.log("EMPLOYEE ID", graphUser?.employeeId);
-
                 const mobilePhone =
                     graphUser?.mobilePhone || "Not Found";
 
@@ -174,14 +171,6 @@ export class WhitelistService {
                         BadgeNumber: badgeNumber,
                         Status: "Inactive",
                     });
-
-                console.log(
-                    `User ${email} added to Whitelist WA.`
-                );
-            } else {
-                console.log(
-                    `User ${email} already exists in Whitelist WA.`
-                );
             }
 
             // 3. Check if user already exists in Approval Map
@@ -200,14 +189,6 @@ export class WhitelistService {
                         Title: email,
                         OfficialId: userId
                     });
-
-                console.log(
-                    `User ${email} added to Approval Map.`
-                );
-            } else {
-                console.log(
-                    `User ${email} already exists in Approval Map.`
-                );
             }
 
         } catch (err) {
@@ -218,13 +199,13 @@ export class WhitelistService {
                 JSON.stringify(errorObj).indexOf("SPDuplicateValuesFoundException") !== -1
             ) {
                 console.warn(
-                    `User ${email} duplicate detected via exception.`
+                    "User duplicate detected via exception."
                 );
                 return;
             }
 
             console.error(
-                `Error adding WA notification / Approval Map for ${email}:`,
+                "Error adding WA notification / Approval Map:",
                 err
             );
 

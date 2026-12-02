@@ -124,7 +124,7 @@ const Specimen: React.FC<ISpecimenProps> = ({ userDisplayName, context }) => {
         }
       })
       .catch((err) => {
-        console.error("❌ Gagal mengupdate file:", err);
+        console.error("❌ Failed to update file:", err);
       });
   };
 

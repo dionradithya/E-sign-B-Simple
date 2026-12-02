@@ -2,7 +2,6 @@ import * as React from 'react';
 import { WebPartContext } from "@microsoft/sp-webpart-base";
 import { Stack, PrimaryButton, Label, Checkbox, IconButton, NormalPeoplePicker, IPersonaProps, Toggle } from '@fluentui/react';
 import { IApprovalMapItem } from '../../../common/services/ApprovalService';
-import { useTouchDrag, startTouchDrag } from './TouchDragContext';
 import { ISignaturePlaceholder } from './PdfViewer';
 import { getSP } from '../../../common/pnpjsConfig';
 import { WhitelistService } from '../../../common/services/WhitelistService';
@@ -101,6 +100,7 @@ interface ISidebarProps {
     isFinance: boolean;
     gridBoxes: IGridBox[];
     onAddGridBox: () => void;
+    onAddApprovalBoxAutoFill: () => void;
     onUpdateGridBox: (id: string, updates: Partial<IGridBox>) => void;
     onClearGridBoxes: () => void;
     texts: ITextAnnotation[];
@@ -134,6 +134,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
     isFinance,
     gridBoxes,
     onAddGridBox,
+    onAddApprovalBoxAutoFill,
     onUpdateGridBox,
     onClearGridBoxes,
     texts,
@@ -182,6 +183,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
     const clampGridSize = (value: string): number => Math.min(10, Math.max(1, parseInt(value) || 1));
 
     const selectedGridBox = gridBoxes.find(b => b.id === selectedId);
+    const boxHasAnchored = !!selectedGridBox && placeholders.some(p => p.gridBoxId === selectedGridBox.id);
     const selectedText = texts.find(t => t.id === selectedId);
 
     const updateCell = (box: IGridBox, index: number, updates: Partial<IGridBoxCell>): void => {
@@ -224,10 +226,6 @@ const Sidebar: React.FC<ISidebarProps> = ({
                 const badgeNumber =
                     whitelistItem?.BadgeNumber || "";
 
-                console.log("APPROVER EMAIL:", email);
-                console.log("APPROVER WHITELIST ITEM:", whitelistItem);
-                console.log("APPROVER BADGE FROM LIST:", badgeNumber);
-
                 const newApprover: IApprover = {
                     id: parseInt(item.key as string) || 0,
                     displayName: item.text || "",
@@ -254,23 +252,6 @@ const Sidebar: React.FC<ISidebarProps> = ({
         } finally {
             setAddingApprover(false);
         }
-    };
-
-    // Touch drag context for mobile support
-    const { setDragData, setIsDragging } = useTouchDrag();
-
-    const onDragStart = (e: React.DragEvent<HTMLButtonElement>, approver: IApprover, type: 'initial' | 'signature'): void => {
-        e.dataTransfer.setData("type", type);
-        e.dataTransfer.setData("approverId", approver.id.toString());
-        e.dataTransfer.setData("checklistName", approver.includeName.toString());
-        e.dataTransfer.setData("checklistDate", approver.includeDate.toString());
-        e.dataTransfer.setData("checklistBadge", approver.includeBadge.toString());
-        e.dataTransfer.effectAllowed = "copy";
-    };
-
-    // Touch event handler for mobile - tap to select, then tap on PDF to place
-    const handleTouchSelect = (approver: IApprover, type: 'initial' | 'signature'): void => {
-        startTouchDrag(setDragData, setIsDragging, approver, type);
     };
 
     const handleApproverChange = (
@@ -783,6 +764,14 @@ const Sidebar: React.FC<ISidebarProps> = ({
                     </button>
                     <button
                         type="button"
+                        className="btn btn-sm btn-outline-secondary flex-grow-1"
+                        disabled={!fileLoaded}
+                        onClick={onAddApprovalBoxAutoFill}
+                    >
+                        Add Approval Box (auto-fill)
+                    </button>
+                    <button
+                        type="button"
                         className="btn btn-sm btn-outline-danger"
                         disabled={gridBoxes.length === 0}
                         onClick={onClearGridBoxes}
@@ -837,6 +826,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
                                     type="number"
                                     min={1}
                                     max={10}
+                                    disabled={boxHasAnchored}
                                     value={selectedGridBox.rows}
                                     className="form-control form-control-sm"
                                     onChange={(e) => {
@@ -851,6 +841,7 @@ const Sidebar: React.FC<ISidebarProps> = ({
                                     type="number"
                                     min={1}
                                     max={10}
+                                    disabled={boxHasAnchored}
                                     value={selectedGridBox.cols}
                                     className="form-control form-control-sm"
                                     onChange={(e) => {
@@ -860,6 +851,9 @@ const Sidebar: React.FC<ISidebarProps> = ({
                                 />
                             </div>
                         </div>
+                        {boxHasAnchored && (
+                            <HelpText className="mb-2" always>Rows and columns are fixed for an auto-filled approval box.</HelpText>
+                        )}
 
                         {selectedGridBox.cells.map((cell, i) => (
                             <div key={i} className="mb-2">
